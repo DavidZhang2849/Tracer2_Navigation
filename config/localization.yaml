@@ -53,6 +53,8 @@
     reinitialization_trigger_seed_translation_scale_m: 100.0
     reinitialization_trigger_threshold: 0.95
     reject_above_score_threshold: true
+    limit_scan_to_map_xy: true
+    # The effective horizontal range is capped by the loaded PCD's XY diagonal.
     scan_max_range: 100.0
     scan_min_range: 1.0
     scan_period: 0.1

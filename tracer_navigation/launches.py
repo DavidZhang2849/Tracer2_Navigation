@@ -100,6 +100,7 @@ def description(component):
         'localization': {'map': '', 'map_yaml': '', 'rviz': 'true',
                          'localization_config': str(root / 'config' / 'localization.yaml'),
                          'auto_initialize': 'true', 'publish_sensor_tf': 'true',
+                         'g2_candidate_source': 'ndt_grid',
                          'publish_robot_model': 'true', 'model_joint_states': '',
                          'state_file': ''},
         'nav2': {'map_yaml': '', 'autostart': 'true',
@@ -108,6 +109,7 @@ def description(component):
                        'start_lidar': 'true', 'start_localization': 'true',
                        'rviz': 'true', 'autostart': 'true',
                        'auto_initialize': 'true', 'publish_sensor_tf': 'true',
+                       'g2_candidate_source': 'ndt_grid',
                        'publish_robot_model': 'true', 'model_joint_states': '',
                        'localization_config': str(root / 'config' / 'localization.yaml'),
                        'nav2_config': str(root / 'config' / 'nav2_humble.yaml'),
@@ -204,6 +206,7 @@ def actions(context, component):
             'restore_saved_pose': str(auto).lower(),
             'enable_global_initialization': str(auto).lower(),
             'enable_g3_recovery': str(auto).lower(), 'start_rviz': 'false',
+            'g2_candidate_source': value(context, 'g2_candidate_source'),
             'g2_registration_sensor_height_m': str(
                 hardware.get('localization', {}).get('global_sensor_height_m', 1.0)),
         }
@@ -297,6 +300,7 @@ def actions(context, component):
                 rviz=boolean(context, 'rviz'),
                 localization_config=value(context, 'localization_config'),
                 auto_initialize=boolean(context, 'auto_initialize'),
+                g2_candidate_source=value(context, 'g2_candidate_source'),
                 publish_sensor_tf=boolean(context, 'publish_sensor_tf'),
                 publish_robot_model=boolean(context, 'publish_robot_model'),
                 model_joint_states=value(context, 'model_joint_states'),

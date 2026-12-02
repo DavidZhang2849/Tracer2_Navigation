@@ -6,7 +6,7 @@ from launch import LaunchDescription, LaunchService
 from launch.actions import ExecuteProcess, SetLaunchConfiguration, TimerAction
 import pytest
 
-from tracer_navigation.configuration import load_hardware
+from tracer_navigation.configuration import load_hardware, read_yaml
 from tracer_navigation.launches import description
 
 
@@ -52,6 +52,9 @@ def test_delayed_bringup_check_survives_scoped_includes(
     assert service.run() == 0
     assert '/lidar_localization' in commands
     assert ('/map', '/localization/map_cloud') in remaps['/lidar_localization']
+    search = commands['/global_localization_node']
+    search_config = read_yaml(search[search.index('--params-file') + 1])
+    assert search_config['/**']['ros__parameters']['candidate_source'] == 'ndt_grid'
     if component == 'navigation':
         assert '/map_server' in commands, sorted(commands)
         assert ('/map', '/localization/map_cloud') not in remaps['/map_server']

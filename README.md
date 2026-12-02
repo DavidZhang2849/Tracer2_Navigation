@@ -26,7 +26,11 @@ ros2 launch tracer_navigation mid360.launch.py
 ros2 launch tracer_navigation localization.launch.py
 ```
 
-定位会使用 `map_corridor.pcd` 与配套的 `nav2/map_corridor.yaml` 尝试自动初始化。
+定位使用 `config/hardware.yaml` 中的 PCD 和二维地图进行自动初始化。
+首次全局搜索在二维地图与 PCD 的 XY 范围交集内以 1 m、30° 枚举种子，
+用快速 NDT 评分选出最佳种子，随后以 1.0 m 和 0.3 m 分别粗配准和精配准。
+初始位姿须经过多帧确认。自动初始化和持续定位都以 PCD 的 XY 对角线限制扫描点的
+水平距离，并在配准时使用投影落在 PCD XY 边界内的扫描点。
 如果无法确认位置，使用 RViz 的 **2D Pose Estimate**。确认点云与地图重合后，
 终端 4 启动导航，使用 **Nav2 Goal** 发送目标：
 
@@ -151,6 +155,9 @@ ros2 launch tracer_navigation navigation.launch.py \
 ```
 
 自动初始化可设 `auto_initialize:=false`，改用手动初始位姿。
+比较原有 BBS 搜索时使用 `g2_candidate_source:=bbs`。默认的 `ndt_grid` 需要
+重新构建 `~/lidarloc_ws` 中的 `lidar_localization_ros2`，启动日志会记录网格候选数、
+最佳种子及粗、精配准的 fitness。
 仅做启动配置检查可设 `autostart:=false`；查看全部入口参数可加 `--show-args`。
 
 ## 在 RViz 中显示机器人模型
