@@ -17,6 +17,7 @@
     enable_registration_localizability_diagnostics: false
     enable_reinitialization_request_latch: true
     enable_reinitialization_request_output: true
+    enable_scan_motion_guard: true
     enable_scan_voxel_filter: false
     enable_seed_correction_guard: false
     enable_timer_publishing: true
@@ -57,6 +58,12 @@
     # The effective horizontal range is capped by the loaded PCD's XY diagonal.
     scan_max_range: 100.0
     scan_min_range: 1.0
+    # Speed limits match the Nav2 controller. Keep margins for scan-to-map jitter.
+    scan_motion_guard_max_linear_speed_mps: 0.30
+    scan_motion_guard_max_angular_speed_rad_s: 0.60
+    scan_motion_guard_xy_margin_m: 0.07
+    scan_motion_guard_yaw_margin_deg: 3.0
+    scan_motion_guard_max_tilt_deg: 12.0
     scan_period: 0.1
     scan_time_range_max_duration_ratio: 2.0
     score_threshold: 6.0
