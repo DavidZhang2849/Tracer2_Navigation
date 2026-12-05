@@ -38,14 +38,35 @@ ros2 launch tracer_navigation localization.launch.py
 ros2 launch tracer_navigation nav2.launch.py
 ```
 
+默认单目标导航（RViz 的 **Nav2 Goal** 或 `/navigate_to_pose`）收到目标后等待 3 秒，
+给发令人员留出离开机器人通行区域的时间。随后调用一次
+`/local_costmap/clear_entirely_local_costmap`，收到服务响应后才开始全局路径规划。
+清图请求超时会终止本次目标。雷达会继续标记仍在感知范围内的障碍。
+自定义 `default_nav_to_pose_bt_xml` 或 Action 的 `behavior_tree` 字段仍可指定其他行为树。
 
-默认开启局部体素发布。`nav2.launch.py` 自动启动
+在另一终端监听 `ros2 topic echo /behavior_tree_log`，可观察
+`WaitBeforePlanning`、`ClearLocalCostmapBeforePlanning` 和 `ComputePathToPose` 的执行顺序。
+
+默认开启局部体素发布。使用原 VoxelLayer 时，`nav2.launch.py` 自动启动
 `/local_costmap/voxel_visualizer`，订阅 `/local_costmap/voxel_grid`
 并转换为 `/local_costmap/voxel_marked_cloud`。RViz 的
 `Controller → Local VoxelGrid` 默认启用，以 0.1 m 方块按高度着色显示占据体素，
 无需额外运行转换命令；观察高度时可将 Views 切换为 Orbit。
 分步启动定位和 Nav2 时也使用同一显示链路；仅启动定位时须等 Nav2 发布体素。
 自定义 Nav2 配置若关闭 `voxel_layer` 或 `publish_voxel_map`，则不启动转换节点。
+
+安装 Humble 的 Spatio-Temporal Voxel Layer 后，默认局部体素保留 1.5 秒。
+每次观测重新计时，过期后对应的局部占据与膨胀随地图刷新移除。
+当前障碍继续由新点云维持，点云超过 0.5 秒未更新时该层报告数据过期。
+RViz 继续显示 `/local_costmap/voxel_marked_cloud`，局部和全局地图各自接收对应的过滤点云。
+启动参数 `local_voxel_decay:=1.5` 可显式选择衰减秒数，`local_voxel_decay:=0` 选择原 VoxelLayer。
+默认 `auto` 在插件缺失时会在启动日志提示并使用原 VoxelLayer 的射线清除。
+
+构建和重新启动 Nav2 前，确保设备已安装插件。
+
+```bash
+sudo apt install ros-humble-spatio-temporal-voxel-layer
+```
 
 
 # 本机 Tracer / MID360 定位与导航
@@ -148,8 +169,8 @@ ros2 launch tracer_navigation navigation.launch.py start_base:=false start_lidar
 
 ```bash
 ros2 launch tracer_navigation navigation.launch.py \
-  map:=/home/steno/maps/home.pcd \
-  map_yaml:=/home/steno/maps/nav2/home.yaml \
+  map:=/home/steno/maps/home_new.pcd \
+  map_yaml:=/home/steno/maps/nav2/home_new.yaml \
   hardware_config:=/home/steno/agilex_tracer_ros2_ws/src/tracer_navigation/config/hardware.yaml \
   rviz:=true
 ```
@@ -262,7 +283,31 @@ ros2 launch tracer_navigation mapping.launch.py
 代码写到编译期 `ROOT_DIR/PCD/scans.pcd`；这个路径不受 `map_output` 控制。
 FAST-LIO 的 `camera_init -> body` 是其建图坐标系，未把它硬拼为导航的轮式 odom。
 
+## 对原故障目标单独试算全局路径
+
+在 **Fixed Frame = map** 时，用诊断 RViz 的 **Publish Point** 读取原目标坐标。先启动下面的监听命令，再点目标。
+
+```bash
+ros2 topic echo /navigation_check/clicked_point --once
+```
+
+等当前导航任务结束后再单独试算，以免与正在执行的任务同时请求同一规划器。将示例 X、Y 替换成故障目标的实际坐标。若原目标有朝向要求，用其四元数替换示例的单位四元数。
+
+```bash
+x=1.25
+y=-0.60
+ros2 run tracer_navigation navigation_check --duration 10 --goal "$x" "$y"
+ros2 action send_goal /compute_path_to_pose nav2_msgs/action/ComputePathToPose \
+  "{goal: {header: {frame_id: map}, pose: {position: {x: ${x}, y: ${y}, z: 0.0}, orientation: {w: 1.0}}}, planner_id: GridBased, use_start: false}"
+```
+
+`use_start: false` 使用规划器当前从 TF 获取的起点。如果规划失败，记录规划节点日志、目标坐标以及同一时刻的全局代价图。规划成功时查看 `/plan` 与全局代价图的位置关系。如果全局试算成功但原导航失败，对照故障时刻的局部图、控制器日志和已有运行中的 `/cmd_vel_nav -> /cmd_vel`，区分控制器未生成可行速度、平滑器未转发或底盘未跟随。
+
 ## 诊断和验证
+
+路径规划失败时，使用 `ros2 run tracer_navigation navigation_check` 采样定位、TF 和
+代价地图。诊断 RViz、实车观测顺序和规划试算命令见
+[路径规划与导航失败排查](docs/navigation_diagnostics.zh-CN.md)。
 
 ```bash
 ros2 run tracer_navigation doctor --navigation

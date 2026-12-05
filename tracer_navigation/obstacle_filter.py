@@ -13,7 +13,7 @@ from sensor_msgs.msg import PointCloud2, PointField
 from tf2_ros import Buffer, TransformException, TransformListener
 
 
-def filter_cloud(cloud, transform, min_height, max_height):
+def filter_cloud(cloud, transform, min_height, max_height, min_range=0.0):
     """Keep original point records whose transformed base-frame Z is in range.
 
     Retaining the sensor frame, timestamp and complete records preserves the
@@ -52,6 +52,9 @@ def filter_cloud(cloud, transform, min_height, max_height):
               transform.translation.z)
     keep = (np.isfinite(points['x']) & np.isfinite(points['y']) &
             np.isfinite(points['z']) & (height >= min_height) & (height <= max_height))
+    if min_range > 0:
+        distance_squared = points['x'] ** 2 + points['y'] ** 2 + points['z'] ** 2
+        keep &= distance_squared >= min_range ** 2
     records = np.ndarray(
         (cloud.height, cloud.width, cloud.point_step), dtype=np.uint8,
         buffer=cloud.data, strides=(cloud.row_step, cloud.point_step, 1),
@@ -71,17 +74,19 @@ class ObstacleHeightFilter(Node):
             'base_frame': 'base_link',
             'min_height': 0.08,
             'max_height': 1.50,
+            'min_range': 0.0,
             'transform_timeout': 0.1,
         }
         self.declare_parameters('', list(defaults.items()))
         params = {name: self.get_parameter(name).value for name in defaults}
         self.base_frame = params['base_frame']
         self.min_height, self.max_height = params['min_height'], params['max_height']
+        self.min_range = params['min_range']
         timeout = params['transform_timeout']
         if (not all(math.isfinite(value) for value in
-                    (self.min_height, self.max_height, timeout)) or
-                self.min_height >= self.max_height or timeout < 0):
-            raise ValueError('height limits must be finite and increasing; timeout must be >= 0')
+                    (self.min_height, self.max_height, self.min_range, timeout)) or
+                self.min_height >= self.max_height or self.min_range < 0 or timeout < 0):
+            raise ValueError('height limits must be increasing; min_range and timeout must be >= 0')
         if params['input_topic'] == params['output_topic']:
             raise ValueError('obstacle filter input and output topics must differ')
         self.timeout = Duration(seconds=timeout)
@@ -100,7 +105,8 @@ class ObstacleHeightFilter(Node):
             transform = self.buffer.lookup_transform(
                 self.base_frame, cloud.header.frame_id,
                 Time.from_msg(cloud.header.stamp), timeout=self.timeout)
-            output = filter_cloud(cloud, transform.transform, self.min_height, self.max_height)
+            output = filter_cloud(cloud, transform.transform, self.min_height, self.max_height,
+                                  self.min_range)
         except (TransformException, KeyError, ValueError, TypeError) as error:
             self.get_logger().warning(
                 f'Obstacle cloud skipped: {error}', throttle_duration_sec=5.0)

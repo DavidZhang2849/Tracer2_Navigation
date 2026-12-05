@@ -22,6 +22,7 @@ from rclpy.qos import qos_profile_sensor_data
 from geometry_msgs.msg import TransformStamped, Twist
 from lifecycle_msgs.srv import GetState
 from nav2_msgs.action import ComputePathToPose, NavigateToPose
+from nav2_msgs.msg import BehaviorTreeLog
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import Imu, PointCloud2, PointField
 from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
@@ -73,6 +74,7 @@ def main():
     process = subprocess.Popen([
         'ros2', 'launch', 'tracer_navigation', 'nav2.launch.py',
         f'map_yaml:={root / "map.yaml"}',
+        'local_voxel_decay:=0',
     ], stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     rclpy.init(args=[])
     node = rclpy.create_node('tracer_mock_base')
@@ -100,6 +102,16 @@ def main():
         state['commands'] += abs(msg.linear.x) + abs(msg.angular.z) > 0.001
 
     node.create_subscription(Twist, '/cmd_vel', on_velocity, 10)
+    bt_events = []
+
+    def on_tree_log(msg):
+        bt_events.extend(msg.event_log)
+
+    def event_times(name, status):
+        return [event.timestamp.sec + event.timestamp.nanosec / 1e9 for event in bt_events
+                if event.node_name == name and event.current_status == status]
+
+    node.create_subscription(BehaviorTreeLog, '/behavior_tree_log', on_tree_log, 10)
 
     def tick():
         now = time.monotonic()
@@ -182,15 +194,49 @@ def main():
         assert navigator.wait_for_server(timeout_sec=5)
         goal = NavigateToPose.Goal()
         goal.pose.header.frame_id = 'map'
-        goal.pose.pose.position.x = 1.5
+        goal.pose.pose.position.x = 2.0
         goal.pose.pose.orientation.w = 1.0
         future = navigator.send_goal_async(goal)
         assert spin_until(node, future.done, 10)
         handle = future.result()
         assert handle.accepted
+        assert spin_until(node, lambda: event_times('WaitBeforePlanning', 'RUNNING'), 2)
         result = handle.get_result_async()
+        cancel = handle.cancel_goal_async()
+        assert spin_until(node, lambda: cancel.done() and result.done(), 5)
+        assert result.result().status == 5
+        assert not spin_until(node, lambda: event_times('ClearLocalCostmapBeforePlanning', 'SUCCESS'),
+                              3.2), 'Canceled goal cleared the local costmap'
+        assert not event_times('ComputePathToPose', 'RUNNING') and state['commands'] == 0
+        bt_events.clear()
+
+        future = navigator.send_goal_async(goal)
+        assert spin_until(node, future.done, 10) and future.result().accepted
+        first_result = future.result().get_result_async()
+        assert spin_until(node, lambda: event_times('WaitBeforePlanning', 'RUNNING'), 2)
+        assert not spin_until(node, lambda: event_times('ClearLocalCostmapBeforePlanning', 'SUCCESS'),
+                              1), 'Local costmap cleared before the delay'
+        goal.pose.pose.position.x = 1.5
+        future = navigator.send_goal_async(goal)
+        assert spin_until(node, future.done, 10) and future.result().accepted
+        assert spin_until(node, lambda: len(event_times('WaitBeforePlanning', 'RUNNING')) == 2, 2)
+        assert spin_until(node, first_result.done, 2)
+        assert first_result.result().status == 6
+        assert not event_times('ClearLocalCostmapBeforePlanning', 'SUCCESS')
+        assert not event_times('ComputePathToPose', 'RUNNING') and state['commands'] == 0
+        handle = future.result()
+        result = handle.get_result_async()
+        assert spin_until(node, lambda: event_times('ComputePathToPose', 'RUNNING'), 10)
+        _, latest_wait = event_times('WaitBeforePlanning', 'RUNNING')
+        clear_complete, = event_times('ClearLocalCostmapBeforePlanning', 'SUCCESS')
+        planning_start = event_times('ComputePathToPose', 'RUNNING')[0]
+        assert clear_complete - latest_wait >= 2.99
+        assert planning_start >= clear_complete
+        print(f'Preempting goal waited {clear_complete - latest_wait:.3f}s and '
+              'cleared once before planning', flush=True)
         assert spin_until(node, result.done, 55), f'Navigation timed out: {state}'
         assert result.result().status == 4, f'Goal failed: {state}'
+        assert len(event_times('ClearLocalCostmapBeforePlanning', 'SUCCESS')) == 1
         assert state['commands'] > 0 and state['x'] > 1.0
         print('NavigateToPose succeeded; smoothed /cmd_vel reached the simulated base', flush=True)
         report = {'test': 'synthetic navigation, no CAN hardware', 'active_servers': sorted(active),

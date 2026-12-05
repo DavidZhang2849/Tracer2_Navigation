@@ -1,0 +1,32 @@
+<root main_tree_to_execute="TracerNavigateToPose">
+  <include ros_pkg="nav2_bt_navigator"
+           path="behavior_trees/navigate_to_pose_w_replanning_and_recovery.xml"/>
+  <BehaviorTree ID="TracerNavigateToPose">
+    <Sequence name="NavigateToPose">
+      <!-- Only a changed goal restarts the sequence. Service and navigation failures
+           are terminal outcomes and must not repeat the pre-planning clear. -->
+      <RetryUntilSuccessful num_attempts="-1">
+        <WhileDoElse name="RestartForChangedGoal">
+          <GoalUpdated/>
+          <AlwaysFailure/>
+          <Fallback name="RecordNavigationResult">
+            <Sequence name="PrepareAndNavigate">
+              <Delay name="WaitBeforePlanning" delay_msec="3000">
+                <ClearEntireCostmap name="ClearLocalCostmapBeforePlanning"
+                                    service_name="local_costmap/clear_entirely_local_costmap"
+                                    server_timeout="2000"/>
+              </Delay>
+              <SubTree ID="MainTree" __shared_blackboard="true"/>
+              <SetBlackboard output_key="tracer_goal_outcome" value="succeeded"/>
+            </Sequence>
+            <SetBlackboard output_key="tracer_goal_outcome" value="failed"/>
+          </Fallback>
+        </WhileDoElse>
+      </RetryUntilSuccessful>
+      <BlackboardCheckString value_A="{tracer_goal_outcome}" value_B="succeeded"
+                             return_on_mismatch="FAILURE">
+        <AlwaysSuccess/>
+      </BlackboardCheckString>
+    </Sequence>
+  </BehaviorTree>
+</root>

@@ -24,6 +24,7 @@ setup(
     license='Apache-2.0',
     entry_points={'console_scripts': [
         'doctor = tracer_navigation.doctor:main',
+        'navigation_check = tracer_navigation.navigation_check:main',
         'obstacle_height_filter = tracer_navigation.obstacle_filter:main',
     ]},
 )

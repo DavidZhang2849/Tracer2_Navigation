@@ -15,6 +15,9 @@
   <exec_depend>sensor_msgs</exec_depend>
   <exec_depend>nav_msgs</exec_depend>
   <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>diagnostic_msgs</exec_depend>
+  <exec_depend>lifecycle_msgs</exec_depend>
+  <exec_depend>nav2_msgs</exec_depend>
   <exec_depend>tf2_ros_py</exec_depend>
   <exec_depend>tf2_ros</exec_depend>
   <exec_depend>tcurdf</exec_depend>
@@ -26,6 +29,7 @@
   <exec_depend>fast_lio</exec_depend>
   <exec_depend>lidar_localization_ros2</exec_depend>
   <exec_depend>nav2_bringup</exec_depend>
+  <exec_depend>nav2_bt_navigator</exec_depend>
   <exec_depend>nav2_costmap_2d</exec_depend>
   <exec_depend>nav2_map_server</exec_depend>
   <exec_depend>nav2_lifecycle_manager</exec_depend>
@@ -33,9 +37,6 @@
   <test_depend>python3-pytest</test_depend>
   <test_depend>python3-numpy</test_depend>
   <test_depend>python3-catkin-pkg</test_depend>
-  <test_depend>nav2_msgs</test_depend>
   <test_depend>sensor_msgs_py</test_depend>
-  <test_depend>diagnostic_msgs</test_depend>
-  <test_depend>lifecycle_msgs</test_depend>
   <export><build_type>ament_python</build_type></export>
 </package>

@@ -1,8 +1,9 @@
 """Launch composition; vendor algorithm code is used without hardware patches."""
 
+import math
 from pathlib import Path
 
-from ament_index_python.packages import get_package_share_directory
+from ament_index_python.packages import PackageNotFoundError, get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription
 from launch.actions import LogInfo, OpaqueFunction
@@ -10,7 +11,7 @@ from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node, SetRemap
 
-from .configuration import load_hardware, localization_parameters, nav2_parameters
+from .configuration import enable_voxel_decay, load_hardware, localization_parameters, nav2_parameters
 from .configuration import obstacle_filter_parameters
 from .configuration import read_yaml, temporary_yaml, validate_map_yaml
 
@@ -104,6 +105,7 @@ def description(component):
                          'publish_robot_model': 'true', 'model_joint_states': '',
                          'state_file': ''},
         'nav2': {'map_yaml': '', 'autostart': 'true',
+                 'local_voxel_decay': 'auto',
                  'nav2_config': str(root / 'config' / 'nav2_humble.yaml')},
         'navigation': {'map': '', 'map_yaml': '', 'start_base': 'true',
                        'start_lidar': 'true', 'start_localization': 'true',
@@ -113,6 +115,7 @@ def description(component):
                        'publish_robot_model': 'true', 'model_joint_states': '',
                        'localization_config': str(root / 'config' / 'localization.yaml'),
                        'nav2_config': str(root / 'config' / 'nav2_humble.yaml'),
+                       'local_voxel_decay': 'auto',
                        'state_file': ''},
     }
     arguments.update(by_component[component])
@@ -238,7 +241,33 @@ def actions(context, component):
     if component == 'nav2':
         params = nav2_parameters(read_yaml(value(context, 'nav2_config')),
                                  hardware, use_sim_time)
+        params['bt_navigator']['ros__parameters'].setdefault(
+            'default_nav_to_pose_bt_xml', str(root / 'config' / 'navigate_to_pose.xml'))
         params['map_server']['ros__parameters']['yaml_filename'] = map_yaml
+        local_costmap = params['local_costmap']['local_costmap']['ros__parameters']
+        voxel = local_costmap.get('voxel_layer', {})
+        native_voxel = ('voxel_layer' in local_costmap.get('plugins', []) and
+                        voxel.get('plugin') == 'nav2_costmap_2d::VoxelLayer' and
+                        voxel.get('enabled', True))
+        decay_arg = LaunchConfiguration('local_voxel_decay', default='auto').perform(context)
+        decay = 1.5 if decay_arg == 'auto' else float(decay_arg)
+        if not math.isfinite(decay) or decay < 0:
+            raise ValueError('local_voxel_decay must be auto or a finite nonnegative number')
+        decay_log = ''
+        if decay and native_voxel:
+            try:
+                get_package_share_directory('spatio_temporal_voxel_layer')
+            except PackageNotFoundError:
+                if decay_arg != 'auto':
+                    raise ValueError(
+                        'local_voxel_decay requires ros-humble-spatio-temporal-voxel-layer') from None
+                decay_log = 'STVL package unavailable; retaining local VoxelLayer ray clearing'
+                decay = 0.0
+        elif not native_voxel:
+            decay = 0.0
+        if decay:
+            min_range = enable_voxel_decay(local_costmap, decay)
+            decay_log = f'Local STVL voxel decay={decay:g}s'
         generated = temporary_yaml(params, 'tracer_nav2_')
         # These are the installed Humble lifecycle servers. No AMCL or odom demo.
         servers = [
@@ -258,19 +287,27 @@ def actions(context, component):
             Node(package='tracer_navigation', executable='obstacle_height_filter',
                  name='obstacle_height_filter', parameters=[filter_params], output='screen'),
         ]
+        if decay_log:
+            result.append(LogInfo(msg=decay_log))
+        if decay:
+            local_filter = dict(filter_params, min_range=min_range,
+                                output_topic=local_costmap['voxel_layer']['pointcloud']['topic'])
+            result.append(Node(package='tracer_navigation', executable='obstacle_height_filter',
+                               name='local_obstacle_height_filter', parameters=[local_filter],
+                               output='screen'))
         for package, executable in servers:
             remappings = []
             if executable in ('controller_server', 'behavior_server'):
                 remappings = [('cmd_vel', '/cmd_vel_nav')]
+                if executable == 'controller_server' and decay:
+                    remappings.append(('/local_costmap/voxel_grid',
+                                       '/local_costmap/voxel_marked_cloud'))
             elif executable == 'velocity_smoother':
                 remappings = [('cmd_vel', '/cmd_vel_nav'),
                               ('cmd_vel_smoothed', topics['cmd_vel'])]
             result.append(Node(package=package, executable=executable, name=executable,
                                parameters=[generated], remappings=remappings, output='screen'))
-        local_costmap = params['local_costmap']['local_costmap']['ros__parameters']
-        voxel = local_costmap.get('voxel_layer', {})
-        if ('voxel_layer' in local_costmap.get('plugins', []) and
-                voxel.get('enabled', True) and voxel.get('publish_voxel_map', False)):
+        if native_voxel and not decay and voxel.get('publish_voxel_map', False):
             # RViz displays PointCloud2; this node decodes nav2_msgs/VoxelGrid.
             result.append(Node(
                 package='nav2_costmap_2d', executable='nav2_costmap_2d_cloud',
@@ -308,6 +345,7 @@ def actions(context, component):
             ))
         result.append(include('nav2', **common, map_yaml=map_yaml,
                               nav2_config=value(context, 'nav2_config'),
+                              local_voxel_decay=value(context, 'local_voxel_decay'),
                               autostart=boolean(context, 'autostart')))
         return result
     raise ValueError(f'unknown component: {component}')

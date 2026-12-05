@@ -8,6 +8,8 @@ import tempfile
 
 import yaml
 
+LOCAL_OBSTACLE_CLOUD = '/navigation/local_obstacle_cloud'
+
 
 def read_yaml(path):
     with Path(path).expanduser().open(encoding='utf-8') as stream:
@@ -108,6 +110,38 @@ def nav2_parameters(template, hardware, use_sim_time=False):
         global_frame=frames['odom'], robot_base_frame=frames['base'])
     result['velocity_smoother']['ros__parameters']['odom_topic'] = topics['odom']
     return result
+
+
+def enable_voxel_decay(local_costmap, seconds):
+    """Use STVL for the local layer and preserve its existing obstacle bounds."""
+    voxel = local_costmap['voxel_layer']
+    pointcloud = voxel['pointcloud']
+    min_range = float(pointcloud['obstacle_min_range'])
+    local_costmap['voxel_layer'] = {
+        'plugin': 'spatio_temporal_voxel_layer/SpatioTemporalVoxelLayer',
+        'enabled': voxel['enabled'],
+        'publish_voxel_map': voxel['publish_voxel_map'],
+        'voxel_size': float(local_costmap['resolution']),
+        'voxel_decay': seconds,
+        'decay_model': 0,
+        'mark_threshold': voxel['mark_threshold'],
+        'update_footprint_enabled': True,
+        'observation_sources': 'pointcloud',
+        'pointcloud': {
+            'topic': LOCAL_OBSTACLE_CLOUD,
+            'data_type': 'PointCloud2',
+            'marking': True,
+            'clearing': False,
+            'clear_after_reading': True,
+            'observation_persistence': 0.0,
+            'expected_update_rate': 0.5,
+            'filter': 'passthrough',
+            'obstacle_range': pointcloud['obstacle_max_range'],
+            'min_obstacle_height': voxel['origin_z'],
+            'max_obstacle_height': voxel['origin_z'] + voxel['z_voxels'] * voxel['z_resolution'],
+        },
+    }
+    return min_range
 
 
 def temporary_yaml(data, prefix):
