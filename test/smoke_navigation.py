@@ -5,6 +5,7 @@ Always uses a private localhost ROS domain and starts nav2.launch.py only.
 No Tracer CAN node or Livox driver is started.
 """
 
+import argparse
 import json
 import math
 import os
@@ -52,6 +53,9 @@ def stop_process(process):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--voxel-decay', type=float, default=0.0)
+    options = parser.parse_args()
     # Deliberately overrides inherited production ROS settings.
     os.environ['ROS_DOMAIN_ID'] = '173'
     os.environ['ROS_LOCALHOST_ONLY'] = '1'
@@ -74,7 +78,7 @@ def main():
     process = subprocess.Popen([
         'ros2', 'launch', 'tracer_navigation', 'nav2.launch.py',
         f'map_yaml:={root / "map.yaml"}',
-        'local_voxel_decay:=0',
+        f'local_voxel_decay:={options.voxel_decay:g}',
     ], stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     rclpy.init(args=[])
     node = rclpy.create_node('tracer_mock_base')
@@ -96,12 +100,22 @@ def main():
     static.sendTransform(transforms)
     state = dict(x=0.0, y=0.0, yaw=0.0, v=0.0, w=0.0, commands=0,
                  last_command=0.0, last_tick=time.monotonic())
+    smoothed_commands = []
 
     def on_velocity(msg):
+        stamp = node.get_clock().now().nanoseconds / 1e9
+        smoothed_commands.append((stamp, msg.linear.x, msg.angular.z))
         state.update(v=msg.linear.x, w=msg.angular.z, last_command=time.monotonic())
         state['commands'] += abs(msg.linear.x) + abs(msg.angular.z) > 0.001
 
     node.create_subscription(Twist, '/cmd_vel', on_velocity, 10)
+    raw_commands = []
+
+    def on_raw_velocity(msg):
+        now = node.get_clock().now().nanoseconds / 1e9
+        raw_commands.append((now, msg.linear.x, msg.angular.z))
+
+    node.create_subscription(Twist, '/cmd_vel_nav', on_raw_velocity, 10)
     bt_events = []
 
     def on_tree_log(msg):
@@ -173,7 +187,13 @@ def main():
         print('All eight lifecycle servers active', flush=True)
         costmap_nodes = {i.node_name for i in
                          node.get_subscriptions_info_by_topic('/navigation/obstacle_cloud')}
-        assert {'local_costmap', 'global_costmap'} <= costmap_nodes, costmap_nodes
+        assert 'global_costmap' in costmap_nodes, costmap_nodes
+        if options.voxel_decay:
+            local_nodes = {i.node_name for i in node.get_subscriptions_info_by_topic(
+                '/navigation/local_obstacle_cloud')}
+            assert 'local_costmap' in local_nodes, local_nodes
+        else:
+            assert 'local_costmap' in costmap_nodes, costmap_nodes
         planner = ActionClient(node, ComputePathToPose, '/compute_path_to_pose')
         assert planner.wait_for_server(timeout_sec=5)
         goal = ComputePathToPose.Goal()
@@ -217,6 +237,9 @@ def main():
         assert not spin_until(node, lambda: event_times('ClearLocalCostmapBeforePlanning', 'SUCCESS'),
                               1), 'Local costmap cleared before the delay'
         goal.pose.pose.position.x = 1.5
+        target_yaw = 0.60
+        goal.pose.pose.orientation.z = math.sin(target_yaw / 2)
+        goal.pose.pose.orientation.w = math.cos(target_yaw / 2)
         future = navigator.send_goal_async(goal)
         assert spin_until(node, future.done, 10) and future.result().accepted
         assert spin_until(node, lambda: len(event_times('WaitBeforePlanning', 'RUNNING')) == 2, 2)
@@ -234,14 +257,64 @@ def main():
         assert planning_start >= clear_complete
         print(f'Preempting goal waited {clear_complete - latest_wait:.3f}s and '
               'cleared once before planning', flush=True)
-        assert spin_until(node, result.done, 55), f'Navigation timed out: {state}'
+        assert spin_until(node, result.done, 75), f'Navigation timed out: {state}'
         assert result.result().status == 4, f'Goal failed: {state}'
         assert len(event_times('ClearLocalCostmapBeforePlanning', 'SUCCESS')) == 1
-        assert state['commands'] > 0 and state['x'] > 1.0
-        print('NavigateToPose succeeded; smoothed /cmd_vel reached the simulated base', flush=True)
+        refine_start, = event_times('RefineGoalPose', 'RUNNING')
+        assert event_times('FollowPath', 'SUCCESS')[-1] <= refine_start
+        assert event_times('RefineGoalPose', 'SUCCESS')
+        refine_commands = [(t, v, w) for t, v, w in raw_commands if t >= refine_start]
+        last_translation = max(t for t, v, _ in refine_commands if abs(v) > 0.001)
+        rotation_start = next(t for t, v, w in refine_commands
+                              if t > last_translation and v == 0 and abs(w) > 0.01)
+        rotation_commands = [(v, w) for t, v, w in smoothed_commands if t >= rotation_start]
+        assert any(abs(w) > 0.01 for _, w in rotation_commands)
+        assert all(v == 0 for v, _ in rotation_commands), rotation_commands
+        final_position = [state['x'], state['y']]
+        position_error = math.hypot(state['x'] - 1.5, state['y'])
+        yaw_error = abs(math.remainder(state['yaw'] - target_yaw, math.tau))
+        assert position_error <= 0.015 and yaw_error <= 0.023, state
+        print(f'Fine position and in-place yaw reached: {position_error:.4f} m, '
+              f'{yaw_error:.4f} rad', flush=True)
+
+        def start_turn(offset):
+            goal = NavigateToPose.Goal()
+            goal.pose.header.frame_id = 'map'
+            goal.pose.pose.position.x, goal.pose.pose.position.y = state['x'], state['y']
+            goal.pose.pose.orientation.z = math.sin((state['yaw'] + offset) / 2)
+            goal.pose.pose.orientation.w = math.cos((state['yaw'] + offset) / 2)
+            pending = navigator.send_goal_async(goal)
+            assert spin_until(node, pending.done, 5) and pending.result().accepted
+            return pending.result()
+
+        def refinement_is_turning():
+            starts = event_times('RefineGoalPose', 'RUNNING')
+            return starts and any(t >= starts[-1] and v == 0 and abs(w) > 0.01
+                                  for t, v, w in raw_commands)
+
+        bt_events.clear()
+        turning = start_turn(0.18)
+        first_result = turning.get_result_async()
+        assert spin_until(node, refinement_is_turning, 12), state
+        bt_events.clear()
+        replacement = start_turn(-0.18)
+        assert spin_until(node, first_result.done, 5)
+        assert first_result.result().status == 6
+        replacement_result = replacement.get_result_async()
+        assert spin_until(node, refinement_is_turning, 12), state
+        cancel = replacement.cancel_goal_async()
+        assert spin_until(node, lambda: cancel.done() and replacement_result.done(), 5)
+        assert replacement_result.result().status == 5
+        assert spin_until(node, lambda: abs(state['v']) + abs(state['w']) < 1e-6, 3), state
+        stop = len(raw_commands)
+        assert not spin_until(node, lambda: any(v or w for _, v, w in raw_commands[stop:]), 0.5)
+        print('A goal replaced during refinement stopped, and the replacement canceled cleanly',
+              flush=True)
+
         report = {'test': 'synthetic navigation, no CAN hardware', 'active_servers': sorted(active),
                   'path_poses': path_size, 'nonzero_commands': state['commands'],
-                  'final_position': [state['x'], state['y']]}
+                  'final_position': final_position, 'position_error_m': position_error,
+                  'yaw_error_rad': yaw_error}
         (root / 'result.json').write_text(json.dumps(report, indent=2))
         print(json.dumps(report), flush=True)
     finally:

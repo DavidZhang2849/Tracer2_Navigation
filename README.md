@@ -47,6 +47,24 @@ ros2 launch tracer_navigation nav2.launch.py
 在另一终端监听 `ros2 topic echo /behavior_tree_log`，可观察
 `WaitBeforePlanning`、`ClearLocalCostmapBeforePlanning` 和 `ComputePathToPose` 的执行顺序。
 
+### 到点后的比例微调
+
+默认单目标行为树在 `FollowPath` 成功后启动 `RefineGoalPose`。RViz **Nav2 Goal**
+和 `/navigate_to_pose` 请求中的原始 `pose` 会作为 `pid_pose` 传给微调节点，
+因此即使 NavFn 选择邻近的可达路径终点，微调也以原始目标为准。
+常规导航沿用 XY 0.25 m 和 yaw 0.25 rad 的到点容差，微调成功后才返回总任务成功。
+
+1. **接近位置。** 用车头方向上的位置误差投影乘以线速度比例系数，用指向目标点的
+   方位角误差乘以角速度比例系数。
+2. **原地对向。** 距离误差首次进入 0.01 m 后锁定此阶段。等平移停稳后，
+   线速度保持为零，角速度只依据最终 yaw 的最短角差。默认以 0.02 rad 为达标阈值。
+
+参数位于 `config/nav2_humble.yaml` 的 `goal_refinement.ros__parameters`，
+重启 Nav2 后读取。默认微调限速为 0.08 m/s 和 0.35 rad/s，最多执行 60 秒，
+位置误差超过 0.75 m 时终止。速度通过 `/cmd_vel_nav` 交给原速度平滑器。
+取消、超时、TF 或里程计失效、局部代价图挡住车体扫掠范围时，节点发零速。
+可通过 `/behavior_tree_log` 中的 `RefineGoalPose` 和 `goal_refinement` 日志观察阶段及结果。
+
 默认开启局部体素发布。使用原 VoxelLayer 时，`nav2.launch.py` 自动启动
 `/local_costmap/voxel_visualizer`，订阅 `/local_costmap/voxel_grid`
 并转换为 `/local_costmap/voxel_marked_cloud`。RViz 的
@@ -69,44 +87,6 @@ sudo apt install ros-humble-spatio-temporal-voxel-layer
 ```
 
 
-# 本机 Tracer / MID360 定位与导航
-
-日常启动见[导航启动命令速查](../docs/navigation_startup.zh-CN.md)，包含命令与模块对应、主要 topic 的发布/订阅关系。
-
-完整工程说明见 [开发手册](../docs/real_robot_simulation_engineering_notes.zh-CN.md)，
-含顺序启动、模块参数、topic/TF、算法与标定笔记；引用资料见
-[分类参考清单](../docs/references.zh-CN.md)。本页保留功能包快速操作与验证说明。
-
-ROS 2 Humble 的硬件适配集中在本包。依赖原始 `tracer_base`、
-`livox_ros_driver2`、`fast_lio`、`lidar_localization_ros2` 与 Nav2，算法源码仍在
-各自工作区。地图数据保存在 `~/maps`，不复制进功能包。
-
-临时改动与各项目源码、安装目录的对应关系见
-[同步与原入口兼容记录](docs/synchronization.md)。本包运行使用 `/home/steno` 下的
-项目文件，`/tmp` 用于运行时生成参数和测试输出。
-
-原有 `msg_MID360_launch.py`（CustomMsg）、`rviz_MID360_launch.py`（PointCloud2）
-和 FAST-LIO `mapping.launch.py` 保留原样。新增 `pc2_MID360_launch.py` 为独立文件，
-没有覆盖原入口。本包建图入口选择 CustomMsg，定位/导航入口选择 PointCloud2。
-
-## 已修复的问题
-
-2026-10-22 12:47 的 Nav2 日志直接报错：
-`nav2_navfn_planner::NavfnPlanner` 不在已注册插件列表中。
-本机 Humble 使用 `nav2_navfn_planner/NavfnPlanner`；行为插件也使用
-`nav2_behaviors/Spin` 等带 `/` 的 ID。新的 Nav2 YAML 使用已安装插件定义，
-并补齐 Humble 的 BT 插件库列表。
-
-原导航入口默认 `/velodyne_points`，而本机为 `/livox/lidar`。
-定位与导航的两个点云输入现在共用硬件配置。Nav2 入口只启动导航和 map_server，
-不会再次启动定位；组合入口只创建一个定位节点。
-
-2026-10-28 修复了定位启动约 3 秒后报
-`launch configuration 'run_bringup_check' does not exist` 并关闭整组节点的问题。
-本机 `lidar_localization_ros2/launch/quickstart.launch.py` 的延迟检查现在提前解析
-所需参数，并在注册定时器时判断是否启用；兼容本包的分组作用域和 topic 隔离。
-复核记录见[同步与兼容记录](docs/synchronization.md#2026-10-28-定位启动退出修复)。
-
 ## 文件入口
 
 | 文件 | 用途 |
@@ -125,6 +105,9 @@ ROS 2 Humble 的硬件适配集中在本包。依赖原始 `tracer_base`、
 | `launch/localization.launch.py` | Nav2 TF 模式定位、自动初始化、安装 TF、RViz |
 | `launch/nav2.launch.py` | 仅导航；复用已经启动的底盘、雷达和本包定位 |
 | `launch/navigation.launch.py` | 底盘 + 雷达 + 定位 + Nav2 组合入口 |
+
+
+
 
 ## 构建与环境
 
@@ -241,8 +224,8 @@ map --[lidar_localization]--> odom --[tracer_base]--> base_link
                                                         v
                                                    livox_frame
 
-controller_server / behavior_server -> /cmd_vel_nav
-velocity_smoother                   -> /cmd_vel -> tracer_base -> CAN
+controller_server / behavior_server / goal_refinement -> /cmd_vel_nav
+velocity_smoother                                     -> /cmd_vel -> tracer_base -> CAN
 ```
 
 `odom -> base_link` 来自底盘反馈速度的积分。定位根据三维点云匹配结果计算
@@ -283,26 +266,6 @@ ros2 launch tracer_navigation mapping.launch.py
 代码写到编译期 `ROOT_DIR/PCD/scans.pcd`；这个路径不受 `map_output` 控制。
 FAST-LIO 的 `camera_init -> body` 是其建图坐标系，未把它硬拼为导航的轮式 odom。
 
-## 对原故障目标单独试算全局路径
-
-在 **Fixed Frame = map** 时，用诊断 RViz 的 **Publish Point** 读取原目标坐标。先启动下面的监听命令，再点目标。
-
-```bash
-ros2 topic echo /navigation_check/clicked_point --once
-```
-
-等当前导航任务结束后再单独试算，以免与正在执行的任务同时请求同一规划器。将示例 X、Y 替换成故障目标的实际坐标。若原目标有朝向要求，用其四元数替换示例的单位四元数。
-
-```bash
-x=1.25
-y=-0.60
-ros2 run tracer_navigation navigation_check --duration 10 --goal "$x" "$y"
-ros2 action send_goal /compute_path_to_pose nav2_msgs/action/ComputePathToPose \
-  "{goal: {header: {frame_id: map}, pose: {position: {x: ${x}, y: ${y}, z: 0.0}, orientation: {w: 1.0}}}, planner_id: GridBased, use_start: false}"
-```
-
-`use_start: false` 使用规划器当前从 TF 获取的起点。如果规划失败，记录规划节点日志、目标坐标以及同一时刻的全局代价图。规划成功时查看 `/plan` 与全局代价图的位置关系。如果全局试算成功但原导航失败，对照故障时刻的局部图、控制器日志和已有运行中的 `/cmd_vel_nav -> /cmd_vel`，区分控制器未生成可行速度、平滑器未转发或底盘未跟随。
-
 ## 诊断和验证
 
 路径规划失败时，使用 `ros2 run tracer_navigation navigation_check` 采样定位、TF 和
@@ -310,26 +273,10 @@ ros2 action send_goal /compute_path_to_pose nav2_msgs/action/ComputePathToPose \
 [路径规划与导航失败排查](docs/navigation_diagnostics.zh-CN.md)。
 
 ```bash
-ros2 run tracer_navigation doctor --navigation
-ros2 node info /lidar_localization
-ros2 topic info /livox/lidar -v
-ros2 topic echo /odom --once --field header
-ros2 run tf2_ros tf2_echo odom base_link
-ros2 run tf2_ros tf2_echo map odom
-ros2 lifecycle get /planner_server
-ros2 action list -t
-```
-
-`doctor` 只读取消息与 TF，不发速度命令。定位尚未初始化时 `map -> odom`
-可能暂不可用。使用 `python3 -m pytest test/` 运行配置和启动生命周期测试；隔离环境的
-导航验证脚本见 `test/smoke_navigation.py`，其模拟底盘不会连接 CAN。
-
-```bash
-cd ~/agilex_tracer_ros2_ws/src/tracer_navigation
-python3 -m pytest -q test/test_configuration.py test/test_launch_lifecycle.py
-python3 test/smoke_navigation.py
-python3 test/smoke_obstacle_filter.py
-python3 test/smoke_localization.py
+cd /home/steno/agilex_tracer_ros2_ws/src/tracer_navigation
+source scripts/setup.bash
+python3 -m tracer_navigation.navigation_check --hardware-config config/hardware.yaml --duration 10
+rviz2 -d rviz/navigation_diagnostics.rviz
 ```
 
 两个 smoke 脚本分别强制使用 localhost ROS Domain 173/174，避免向生产域发布测试
@@ -352,6 +299,31 @@ PointCloud2 Nav2 模板，以及 `/opt/ros/humble/share/nav2_bringup` 的 BT 库
 和 RViz 模板；各上游文件仍保留在原工作区。
 
 <a id="gpsr-navigation"></a>
+
+## 对原故障目标单独试算全局路径
+
+在 **Fixed Frame = map** 时，用诊断 RViz 的 **Publish Point** 读取原目标坐标。先启动下面的监听命令，再点目标。
+
+```bash
+ros2 topic echo /navigation_check/clicked_point --once
+```
+
+等当前导航任务结束后再单独试算，以免与正在执行的任务同时请求同一规划器。将示例 X、Y 替换成故障目标的实际坐标。若原目标有朝向要求，用其四元数替换示例的单位四元数。
+
+```bash
+x=1.25
+y=-0.60
+ros2 run tracer_navigation navigation_check --duration 10 --goal "$x" "$y"
+ros2 action send_goal /compute_path_to_pose nav2_msgs/action/ComputePathToPose \
+  "{goal: {header: {frame_id: map}, pose: {position: {x: ${x}, y: ${y}, z: 0.0}, orientation: {w: 1.0}}}, planner_id: GridBased, use_start: false}"
+```
+
+`use_start: false` 使用规划器当前从 TF 获取的起点。如果规划失败，记录规划节点日志、目标坐标以及同一时刻的全局代价图。规划成功时查看 `/plan` 与全局代价图的位置关系。如果全局试算成功但原导航失败，对照故障时刻的局部图、控制器日志和已有运行中的 `/cmd_vel_nav -> /cmd_vel`，区分控制器未生成可行速度、平滑器未转发或底盘未跟随。
+
+
+
+
+
 
 ## GPSR 规划器接入：航点、参数与命令
 

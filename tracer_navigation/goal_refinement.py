@@ -1,0 +1,300 @@
+"""Refine the original goal after the Nav2 navigation subtree succeeds."""
+
+from dataclasses import dataclass, field, fields
+import math
+import time
+
+from action_msgs.msg import GoalStatus, GoalStatusArray
+from geometry_msgs.msg import PolygonStamped, Twist
+from nav2_msgs.action import NavigateToPose
+from nav2_msgs.msg import Costmap
+from nav_msgs.msg import Odometry
+import numpy as np
+import rclpy
+from rcl_interfaces.msg import ParameterDescriptor
+from rclpy.action import ActionServer, CancelResponse, GoalResponse
+from rclpy.action.server import ServerGoalHandle
+from rclpy.clock import Clock, ClockType
+from rclpy.duration import Duration
+from rclpy.executors import ExternalShutdownException
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_action_status_default
+from rclpy.qos import qos_profile_sensor_data
+from rclpy.task import Future
+from rclpy.time import Time
+from tf2_geometry_msgs import do_transform_pose
+from tf2_ros import Buffer, TransformException, TransformListener
+
+from .refinement_control import motion_is_clear, ProportionalRefinement, RefinementParameters
+
+
+def planar_pose(position, orientation):
+    x, y, z, w = orientation.x, orientation.y, orientation.z, orientation.w
+    norm = math.hypot(x, y, z, w)
+    if (not math.isfinite(norm) or norm < 1e-6 or
+            not all(map(math.isfinite, (position.x, position.y, position.z)))):
+        raise ValueError('invalid pose')
+    x, y, z, w = x / norm, y / norm, z / norm, w / norm
+    yaw = math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+    return position.x, position.y, yaw
+
+
+@dataclass
+class RefinementGoal:
+    handle: ServerGoalHandle
+    controller: ProportionalRefinement
+    started: float = field(default_factory=time.monotonic)
+    finished: Future = field(default_factory=Future)
+    target: tuple[float, float, float] | None = None
+    stopped_since: float | None = None
+    waiting_for_stop: bool = True
+    commanded_motion: bool = False
+
+
+class GoalRefinement(Node):
+    def __init__(self):
+        super().__init__('goal_refinement')
+
+        def startup_parameter(name, default):
+            return self.declare_parameter(name, default, ParameterDescriptor(read_only=True)).value
+
+        defaults = RefinementParameters()
+        self.parameters = RefinementParameters(**{
+            entry.name: startup_parameter(entry.name, getattr(defaults, entry.name))
+            for entry in fields(defaults)
+        })
+        self.map_frame = startup_parameter('map_frame', 'map')
+        self.base_frame = startup_parameter('base_frame', 'base_link')
+        odom_topic = startup_parameter('odom_topic', '/odom')
+        self.tf_buffer = Buffer(cache_time=Duration(seconds=600.0))
+        self.tf_listener = TransformListener(self.tf_buffer, self)
+        self.velocity = self.create_publisher(Twist, 'cmd_vel', 1)
+
+        self.active = None
+        self.navigation_active = False
+        self.controller_active = False
+        self.odometry = None
+        self.costmap = None
+        self.footprint = None
+        self.base_footprint = None
+        self.footprint_frame = None
+        self.footprint_stamp = None
+        self.create_subscription(GoalStatusArray, 'navigate_to_pose/_action/status',
+                                 self.navigation_status, qos_profile_action_status_default)
+        self.create_subscription(GoalStatusArray, 'follow_path/_action/status',
+                                 self.controller_status, qos_profile_action_status_default)
+        self.create_subscription(Odometry, odom_topic,
+                                 lambda msg: setattr(self, 'odometry', msg), qos_profile_sensor_data)
+        self.create_subscription(Costmap, 'local_costmap/costmap_raw',
+                                 lambda msg: setattr(self, 'costmap', msg),
+                                 QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        self.create_subscription(PolygonStamped, 'local_costmap/published_footprint',
+                                 lambda msg: setattr(self, 'footprint', msg), qos_profile_sensor_data)
+        self.action_server = ActionServer(
+            self, NavigateToPose, '/tracer_navigation/refine_goal_pose', self.execute,
+            goal_callback=self.accept_goal, handle_accepted_callback=self.start_goal,
+            cancel_callback=lambda _: CancelResponse.ACCEPT)
+        self.create_timer(1 / self.parameters.control_frequency, self.step,
+                          clock=Clock(clock_type=ClockType.STEADY_TIME))
+
+    def navigation_status(self, msg):
+        self.navigation_active = any(
+            entry.status == GoalStatus.STATUS_EXECUTING for entry in msg.status_list)
+
+    def controller_status(self, msg):
+        self.controller_active = any(entry.status in (
+            GoalStatus.STATUS_ACCEPTED, GoalStatus.STATUS_EXECUTING, GoalStatus.STATUS_CANCELING
+        ) for entry in msg.status_list)
+
+    def accept_goal(self, request):
+        if self.active is not None or not self.navigation_active:
+            self.get_logger().warning('Refinement requires an active Nav2 goal and an idle refiner')
+            return GoalResponse.REJECT
+        try:
+            planar_pose(request.pose.pose.position, request.pose.pose.orientation)
+            if not request.pose.header.frame_id:
+                raise ValueError('pid_pose frame_id is empty')
+        except ValueError as error:
+            self.get_logger().error(f'Refinement rejected: {error}')
+            return GoalResponse.REJECT
+        return GoalResponse.ACCEPT
+
+    def start_goal(self, handle):
+        self.active = RefinementGoal(handle, ProportionalRefinement(self.parameters))
+        handle.execute()
+
+    async def execute(self, _handle):
+        await self.active.finished
+        self.active = None
+        return NavigateToPose.Result()
+
+    def finish(self, goal, reason, success=False):
+        self.velocity.publish(Twist())
+        if goal.handle.is_cancel_requested:
+            goal.handle.canceled()
+            self.get_logger().info(f'Refinement canceled: {reason}')
+        elif success:
+            goal.handle.succeed()
+            self.get_logger().info(f'Refinement succeeded: {reason}')
+        else:
+            goal.handle.abort()
+            self.get_logger().error(f'Refinement aborted: {reason}')
+        goal.finished.set_result(None)
+
+    def fresh(self, stamp, age):
+        stamp = Time.from_msg(stamp)
+        delta = (self.get_clock().now() - stamp).nanoseconds / 1e9
+        return stamp.nanoseconds > 0 and -0.2 <= delta <= age
+
+    def robot_pose(self, frame):
+        transform = self.tf_buffer.lookup_transform(frame, self.base_frame, Time())
+        if not self.fresh(transform.header.stamp, 0.75):
+            raise ValueError(f'stale {frame} -> {self.base_frame} TF')
+        return planar_pose(transform.transform.translation, transform.transform.rotation)
+
+    def goal_in_map(self, pid_pose):
+        pose = pid_pose.pose
+        if pid_pose.header.frame_id != self.map_frame:
+            transform = self.tf_buffer.lookup_transform(
+                self.map_frame, pid_pose.header.frame_id, Time.from_msg(pid_pose.header.stamp))
+            pose = do_transform_pose(pose, transform)
+        return planar_pose(pose.position, pose.orientation)
+
+    def footprint_in_base(self, frame):
+        footprint = self.footprint
+        if (footprint is None or footprint.header.frame_id != frame or
+                not self.fresh(footprint.header.stamp, 0.75)):
+            raise ValueError('local costmap footprint is missing or stale')
+        stamp = footprint.header.stamp
+        if frame != self.footprint_frame or stamp != self.footprint_stamp:
+            try:
+                transform = self.tf_buffer.lookup_transform(
+                    frame, self.base_frame, Time.from_msg(stamp)).transform
+            except TransformException:
+                # The footprint and its stamped TF can arrive in either order.
+                if frame == self.footprint_frame and self.fresh(self.footprint_stamp, 0.75):
+                    return self.base_footprint
+                raise
+            x, y, yaw = planar_pose(transform.translation, transform.rotation)
+            points = np.array([(p.x, p.y) for p in footprint.polygon.points])
+            if len(points) < 3 or not np.isfinite(points).all():
+                raise ValueError('invalid local costmap footprint')
+            c, s = math.cos(yaw), math.sin(yaw)
+            self.base_footprint = (points - [x, y]) @ np.array([[c, -s], [s, c]])
+            self.footprint_frame = frame
+            self.footprint_stamp = stamp
+        return self.base_footprint
+
+    def check_motion(self, command, measured):
+        costmap = self.costmap
+        if costmap is None or not self.fresh(costmap.header.stamp, 1.5):
+            raise ValueError('local costmap is missing or stale')
+        frame = costmap.header.frame_id
+        pose = self.robot_pose(frame)
+        footprint = self.footprint_in_base(frame)
+        return (motion_is_clear(costmap, footprint, pose, *command) and
+                motion_is_clear(costmap, footprint, pose, *measured))
+
+    def stopped(self, goal, now, *, linear_only=False):
+        twist = self.odometry.twist.twist
+        if (math.hypot(twist.linear.x, twist.linear.y) > 0.005 or
+                (not linear_only and abs(twist.angular.z) > 0.01)):
+            goal.stopped_since = None
+            return False
+        if goal.stopped_since is None:
+            goal.stopped_since = now
+        # Allow the velocity smoother and the measured chassis velocity to settle.
+        return now - goal.stopped_since >= 0.2
+
+    def step(self):
+        goal = self.active
+        if goal is None or goal.finished.done():
+            return
+        now = time.monotonic()
+        elapsed = now - goal.started
+        if goal.handle.is_cancel_requested or not self.navigation_active:
+            self.finish(goal, 'navigation goal is no longer active')
+            return
+        if elapsed >= self.parameters.timeout:
+            self.finish(goal, 'time limit exceeded')
+            return
+        if self.controller_active:
+            # FollowPath normally reports its terminal status before the refinement goal
+            # arrives. Allow DDS to deliver those events in either order.
+            if goal.commanded_motion or elapsed >= 2.0:
+                self.finish(goal, 'FollowPath still owns velocity control')
+            return
+
+        try:
+            self.control(goal, now)
+        except (TransformException, ValueError) as error:
+            goal.stopped_since = None
+            if goal.commanded_motion or elapsed >= 2.0:
+                self.finish(goal, str(error))
+            else:
+                self.velocity.publish(Twist())
+
+    def control(self, goal, now):
+        pose = self.robot_pose(self.map_frame)
+        if self.odometry is None or not self.fresh(self.odometry.header.stamp, 0.75):
+            raise ValueError('wheel odometry is missing or stale')
+        twist = self.odometry.twist.twist
+        measured = twist.linear.x, twist.angular.z
+        if not all(map(math.isfinite, (*measured, twist.linear.y))):
+            raise ValueError('invalid wheel odometry velocity')
+        if goal.target is None:
+            target = self.goal_in_map(goal.handle.request.pose)
+            self.get_logger().info(
+                f'Refinement starting for pid_pose ({target[0]:.3f}, {target[1]:.3f}, '
+                f'yaw {target[2]:.3f}) in {self.map_frame}')
+            goal.target = target
+
+        was_rotating = goal.controller.position_reached
+        linear, angular, distance, yaw_error = goal.controller.command(pose, goal.target)
+        rotating = goal.controller.position_reached
+        if distance > self.parameters.max_position_error:
+            self.finish(goal, f'pid_pose is {distance:.3f} m away, outside the refinement range')
+            return
+        if rotating and not was_rotating:
+            goal.waiting_for_stop = True
+            goal.stopped_since = None
+            self.get_logger().info(f'Refinement position reached at {distance:.3f} m. '
+                                   'Holding position for final rotation.')
+        if goal.waiting_for_stop:
+            self.velocity.publish(Twist())
+            if not self.stopped(goal, now, linear_only=rotating):
+                return
+            goal.waiting_for_stop = False
+            goal.stopped_since = None
+
+        if rotating and abs(yaw_error) <= self.parameters.yaw_tolerance:
+            if self.stopped(goal, now):
+                self.finish(goal, f'final XY error {distance:.3f} m, yaw error {yaw_error:.3f} rad',
+                            success=True)
+            else:
+                self.velocity.publish(Twist())
+            return
+        goal.stopped_since = None
+        if not self.check_motion((linear, angular), measured):
+            self.finish(goal, 'local costmap blocks the swept footprint')
+            return
+        command = Twist()
+        command.linear.x = linear
+        command.angular.z = angular
+        self.velocity.publish(command)
+        goal.commanded_motion = True
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = GoalRefinement()
+    try:
+        rclpy.spin(node)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        if node.active is not None and rclpy.ok():
+            node.velocity.publish(Twist())
+        node.action_server.destroy()
+        node.destroy_node()
+        rclpy.try_shutdown()

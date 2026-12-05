@@ -106,6 +106,9 @@ def nav2_parameters(template, hardware, use_sim_time=False):
     navigator.update(global_frame=frames['map'], robot_base_frame=frames['base'],
                      odom_topic=topics['odom'])
     result['controller_server']['ros__parameters']['odom_topic'] = topics['odom']
+    refinement = result.setdefault('goal_refinement', {'ros__parameters': {}})['ros__parameters']
+    refinement.update(map_frame=frames['map'], base_frame=frames['base'],
+                      odom_topic=topics['odom'], use_sim_time=use_sim_time)
     result['behavior_server']['ros__parameters'].update(
         global_frame=frames['odom'], robot_base_frame=frames['base'])
     result['velocity_smoother']['ros__parameters']['odom_topic'] = topics['odom']

@@ -3,7 +3,7 @@
            path="behavior_trees/navigate_to_pose_w_replanning_and_recovery.xml"/>
   <BehaviorTree ID="TracerNavigateToPose">
     <Sequence name="NavigateToPose">
-      <!-- Only a changed goal restarts the sequence. Service and navigation failures
+      <!-- Only a changed goal restarts the sequence. Service and action failures
            are terminal outcomes and must not repeat the pre-planning clear. -->
       <RetryUntilSuccessful num_attempts="-1">
         <WhileDoElse name="RestartForChangedGoal">
@@ -17,6 +17,9 @@
                                     server_timeout="2000"/>
               </Delay>
               <SubTree ID="MainTree" __shared_blackboard="true"/>
+              <NavigateToPose name="RefineGoalPose" goal="{goal}"
+                              server_name="/tracer_navigation/refine_goal_pose"
+                              server_timeout="2000"/>
               <SetBlackboard output_key="tracer_goal_outcome" value="succeeded"/>
             </Sequence>
             <SetBlackboard output_key="tracer_goal_outcome" value="failed"/>

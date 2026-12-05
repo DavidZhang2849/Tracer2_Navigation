@@ -59,6 +59,9 @@ def test_topic_and_frame_overrides_reach_every_navigation_consumer():
     assert filtered['max_height'] == 1.50
     for name in ('controller_server', 'velocity_smoother', 'bt_navigator'):
         assert nav[name]['ros__parameters']['odom_topic'] == '/test/odom'
+    refinement = nav['goal_refinement']['ros__parameters']
+    assert (refinement['map_frame'], refinement['base_frame'], refinement['odom_topic']) == (
+        'site', 'chassis', '/test/odom')
 
 
 def test_plugin_ids_match_installed_humble_descriptions():

@@ -286,6 +286,9 @@ def actions(context, component):
                         f'odom={topics["odom"]}, cmd_vel={topics["cmd_vel"]}'),
             Node(package='tracer_navigation', executable='obstacle_height_filter',
                  name='obstacle_height_filter', parameters=[filter_params], output='screen'),
+            Node(package='tracer_navigation', executable='goal_refinement',
+                 name='goal_refinement', parameters=[generated],
+                 remappings=[('cmd_vel', '/cmd_vel_nav')], output='screen'),
         ]
         if decay_log:
             result.append(LogInfo(msg=decay_log))
