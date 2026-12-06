@@ -14,6 +14,7 @@ from launch_ros.actions import Node, SetRemap
 from .configuration import enable_voxel_decay, load_hardware, localization_parameters, nav2_parameters
 from .configuration import obstacle_filter_parameters
 from .configuration import read_yaml, temporary_yaml, validate_map_yaml
+from .door_route import RoomMap
 
 
 def share():
@@ -105,6 +106,7 @@ def description(component):
                          'publish_robot_model': 'true', 'model_joint_states': '',
                          'state_file': ''},
         'nav2': {'map_yaml': '', 'autostart': 'true',
+                 'room_annotation': '',
                  'local_voxel_decay': 'auto',
                  'nav2_config': str(root / 'config' / 'nav2_humble.yaml')},
         'navigation': {'map': '', 'map_yaml': '', 'start_base': 'true',
@@ -115,6 +117,7 @@ def description(component):
                        'publish_robot_model': 'true', 'model_joint_states': '',
                        'localization_config': str(root / 'config' / 'localization.yaml'),
                        'nav2_config': str(root / 'config' / 'nav2_humble.yaml'),
+                       'room_annotation': '',
                        'local_voxel_decay': 'auto',
                        'state_file': ''},
     }
@@ -239,6 +242,10 @@ def actions(context, component):
                                parameters=[{'use_sim_time': use_sim_time}]))
         return result
     if component == 'nav2':
+        annotation = LaunchConfiguration('room_annotation', default='').perform(context)
+        if annotation:
+            annotation = str(Path(annotation).expanduser().resolve())
+            RoomMap.load(annotation, map_yaml)
         params = nav2_parameters(read_yaml(value(context, 'nav2_config')),
                                  hardware, use_sim_time)
         params['bt_navigator']['ros__parameters'].setdefault(
@@ -286,6 +293,11 @@ def actions(context, component):
                         f'odom={topics["odom"]}, cmd_vel={topics["cmd_vel"]}'),
             Node(package='tracer_navigation', executable='obstacle_height_filter',
                  name='obstacle_height_filter', parameters=[filter_params], output='screen'),
+            Node(package='tracer_navigation', executable='region_navigation',
+                 name='region_navigation', parameters=[{
+                     'annotation': annotation, 'map_yaml': map_yaml, 'map_frame': frames['map'],
+                     'base_frame': frames['base'], 'use_sim_time': use_sim_time,
+                 }], output='screen'),
             Node(package='tracer_navigation', executable='goal_refinement',
                  name='goal_refinement', parameters=[generated],
                  remappings=[('cmd_vel', '/cmd_vel_nav')], output='screen'),
@@ -329,6 +341,9 @@ def actions(context, component):
         # Check maps before starting any hardware process.
         map_path = value(context, 'map') or hardware['maps']['pcd']
         Path(map_path).expanduser().resolve(strict=True)
+        annotation = LaunchConfiguration('room_annotation', default='').perform(context)
+        if annotation:
+            RoomMap.load(annotation, map_yaml)
         result = []
         if boolean(context, 'start_base'):
             result.append(include('base', **common))
@@ -348,6 +363,7 @@ def actions(context, component):
             ))
         result.append(include('nav2', **common, map_yaml=map_yaml,
                               nav2_config=value(context, 'nav2_config'),
+                              room_annotation=annotation,
                               local_voxel_decay=value(context, 'local_voxel_decay'),
                               autostart=boolean(context, 'autostart')))
         return result

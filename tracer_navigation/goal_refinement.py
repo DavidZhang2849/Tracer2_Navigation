@@ -1,4 +1,4 @@
-"""Refine the original goal after the Nav2 navigation subtree succeeds."""
+"""Share guarded low-speed control between goal refinement and doorway tracking."""
 
 from dataclasses import dataclass, field, fields
 import math
@@ -6,7 +6,7 @@ import time
 
 from action_msgs.msg import GoalStatus, GoalStatusArray
 from geometry_msgs.msg import PolygonStamped, Twist
-from nav2_msgs.action import NavigateToPose
+from nav2_msgs.action import FollowPath, NavigateToPose
 from nav2_msgs.msg import Costmap
 from nav_msgs.msg import Odometry
 import numpy as np
@@ -25,7 +25,15 @@ from rclpy.time import Time
 from tf2_geometry_msgs import do_transform_pose
 from tf2_ros import Buffer, TransformException, TransformListener
 
+from .door_route import DoorLine
 from .refinement_control import motion_is_clear, ProportionalRefinement, RefinementParameters
+from .refinement_control import yaw_error
+
+
+DOOR_POSITION_TOLERANCE = 0.04
+DOOR_YAW_TOLERANCE = 0.12
+DOOR_MAX_LATERAL_ERROR = 0.08
+DOOR_LOOKAHEAD = 0.25
 
 
 def planar_pose(position, orientation):
@@ -42,13 +50,15 @@ def planar_pose(position, orientation):
 @dataclass
 class RefinementGoal:
     handle: ServerGoalHandle
-    controller: ProportionalRefinement
+    controller: ProportionalRefinement | None
+    door: DoorLine | None = None
     started: float = field(default_factory=time.monotonic)
     finished: Future = field(default_factory=Future)
     target: tuple[float, float, float] | None = None
     stopped_since: float | None = None
     waiting_for_stop: bool = True
     commanded_motion: bool = False
+    parent_ended_at: float | None = None
 
 
 class GoalRefinement(Node):
@@ -94,6 +104,10 @@ class GoalRefinement(Node):
             self, NavigateToPose, '/tracer_navigation/refine_goal_pose', self.execute,
             goal_callback=self.accept_goal, handle_accepted_callback=self.start_goal,
             cancel_callback=lambda _: CancelResponse.ACCEPT)
+        self.door_server = ActionServer(
+            self, FollowPath, '/tracer_navigation/follow_door', self.execute_door,
+            goal_callback=self.accept_door, handle_accepted_callback=self.start_door,
+            cancel_callback=lambda _: CancelResponse.ACCEPT)
         self.create_timer(1 / self.parameters.control_frequency, self.step,
                           clock=Clock(clock_type=ClockType.STEADY_TIME))
 
@@ -123,22 +137,50 @@ class GoalRefinement(Node):
         self.active = RefinementGoal(handle, ProportionalRefinement(self.parameters))
         handle.execute()
 
+    def door_line(self, path):
+        if path.header.frame_id != self.map_frame or any(
+                pose.header.frame_id != self.map_frame for pose in path.poses):
+            raise ValueError(f'door path must be in {self.map_frame}')
+        return DoorLine.from_points([
+            planar_pose(pose.pose.position, pose.pose.orientation)[:2] for pose in path.poses
+        ])
+
+    def accept_door(self, request):
+        if self.active is not None or not self.navigation_active:
+            return GoalResponse.REJECT
+        try:
+            self.door_line(request.path)
+        except ValueError as error:
+            self.get_logger().error(f'Door path rejected: {error}')
+            return GoalResponse.REJECT
+        return GoalResponse.ACCEPT
+
+    def start_door(self, handle):
+        self.active = RefinementGoal(handle, None, door=self.door_line(handle.request.path))
+        handle.execute()
+
     async def execute(self, _handle):
         await self.active.finished
         self.active = None
         return NavigateToPose.Result()
 
+    async def execute_door(self, _handle):
+        await self.active.finished
+        self.active = None
+        return FollowPath.Result()
+
     def finish(self, goal, reason, success=False):
         self.velocity.publish(Twist())
+        label = 'Door crossing' if goal.door is not None else 'Refinement'
         if goal.handle.is_cancel_requested:
             goal.handle.canceled()
-            self.get_logger().info(f'Refinement canceled: {reason}')
+            self.get_logger().info(f'{label} canceled: {reason}')
         elif success:
             goal.handle.succeed()
-            self.get_logger().info(f'Refinement succeeded: {reason}')
+            self.get_logger().info(f'{label} succeeded: {reason}')
         else:
             goal.handle.abort()
-            self.get_logger().error(f'Refinement aborted: {reason}')
+            self.get_logger().error(f'{label} aborted: {reason}')
         goal.finished.set_result(None)
 
     def fresh(self, stamp, age):
@@ -212,7 +254,18 @@ class GoalRefinement(Node):
             return
         now = time.monotonic()
         elapsed = now - goal.started
-        if goal.handle.is_cancel_requested or not self.navigation_active:
+        if goal.handle.is_cancel_requested:
+            self.finish(goal, 'navigation goal is no longer active')
+            return
+        if not self.navigation_active or goal.parent_ended_at is not None:
+            if goal.door is not None:
+                # The parent status can arrive before the forwarded cancellation.
+                # Stop now and keep the goal available to acknowledge cancellation.
+                self.velocity.publish(Twist())
+                if goal.parent_ended_at is None:
+                    goal.parent_ended_at = now
+                if now - goal.parent_ended_at < 0.5:
+                    return
             self.finish(goal, 'navigation goal is no longer active')
             return
         if elapsed >= self.parameters.timeout:
@@ -242,6 +295,9 @@ class GoalRefinement(Node):
         measured = twist.linear.x, twist.angular.z
         if not all(map(math.isfinite, (*measured, twist.linear.y))):
             raise ValueError('invalid wheel odometry velocity')
+        if goal.door is not None:
+            self.follow_door(goal, pose, measured, now)
+            return
         if goal.target is None:
             target = self.goal_in_map(goal.handle.request.pose)
             self.get_logger().info(
@@ -275,6 +331,50 @@ class GoalRefinement(Node):
                 self.velocity.publish(Twist())
             return
         goal.stopped_since = None
+        self.command_motion(goal, linear, angular, measured)
+
+    def follow_door(self, goal, pose, measured, now):
+        line = goal.door
+        along, lateral = line.project(pose[:2])
+        heading_error = yaw_error(line.yaw, pose[2])
+        if goal.waiting_for_stop:
+            if (math.dist(pose[:2], line.start) > DOOR_POSITION_TOLERANCE or
+                    abs(heading_error) > DOOR_YAW_TOLERANCE):
+                self.finish(goal, 'robot is not aligned at the marked door entry')
+                return
+            self.velocity.publish(Twist())
+            if not self.stopped(goal, now):
+                return
+            goal.waiting_for_stop = False
+            goal.stopped_since = None
+
+        distance = math.dist(pose[:2], line.point(line.length))
+        if (abs(lateral) > DOOR_MAX_LATERAL_ERROR or abs(heading_error) > 0.5 or
+                (along > line.length and distance > DOOR_POSITION_TOLERANCE)):
+            self.finish(goal, 'robot left the marked door trajectory')
+            return
+        linear = 0.0
+        if distance <= DOOR_POSITION_TOLERANCE:
+            if abs(heading_error) <= DOOR_YAW_TOLERANCE:
+                self.velocity.publish(Twist())
+                if self.stopped(goal, now):
+                    self.finish(goal, 'stopped at the marked door exit', success=True)
+                return
+            angular = self.parameters.final_yaw_kp * heading_error
+        else:
+            lookahead = line.point(min(line.length, max(0.0, along) + DOOR_LOOKAHEAD))
+            dx, dy = lookahead[0] - pose[0], lookahead[1] - pose[1]
+            alpha = yaw_error(math.atan2(dy, dx), pose[2])
+            if abs(alpha) > math.pi / 3:
+                self.finish(goal, 'lookahead falls outside the forward tracking angle')
+                return
+            linear = min(self.parameters.max_linear_speed, 0.10, max(0.02, distance * 0.5))
+            angular = 2.0 * linear * math.sin(alpha) / max(0.05, math.hypot(dx, dy))
+        limit = self.parameters.max_angular_speed
+        self.command_motion(goal, linear, max(-limit, min(limit, angular)), measured)
+
+    def command_motion(self, goal, linear, angular, measured):
+        goal.stopped_since = None
         if not self.check_motion((linear, angular), measured):
             self.finish(goal, 'local costmap blocks the swept footprint')
             return
@@ -295,6 +395,7 @@ def main(args=None):
     finally:
         if node.active is not None and rclpy.ok():
             node.velocity.publish(Twist())
+        node.door_server.destroy()
         node.action_server.destroy()
         node.destroy_node()
         rclpy.try_shutdown()

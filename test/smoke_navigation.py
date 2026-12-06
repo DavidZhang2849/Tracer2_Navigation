@@ -17,9 +17,10 @@ import tempfile
 import time
 
 import rclpy
+from action_msgs.msg import GoalStatusArray
 from ament_index_python.packages import get_package_share_directory
 from rclpy.action import ActionClient
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import qos_profile_action_status_default, qos_profile_sensor_data
 from geometry_msgs.msg import TransformStamped, Twist
 from lifecycle_msgs.srv import GetState
 from nav2_msgs.action import ComputePathToPose, NavigateToPose
@@ -55,6 +56,7 @@ def stop_process(process):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--voxel-decay', type=float, default=0.0)
+    parser.add_argument('--rooms', action='store_true')
     options = parser.parse_args()
     # Deliberately overrides inherited production ROS settings.
     os.environ['ROS_DOMAIN_ID'] = '173'
@@ -69,17 +71,29 @@ def main():
     for i in range(400):
         for x, y in ((i, 0), (i, 399), (0, i), (399, i)):
             pixels[y * 400 + x] = 0
+    if options.rooms:
+        for door_x in (1.0, 2.3):
+            column = round((door_x + 10) / 0.05)
+            for row in range(400):
+                if abs(199.5 - row) * 0.05 >= 0.7:
+                    pixels[row * 400 + column] = 0
     (root / 'map.pgm').write_bytes(b'P5\n400 400\n255\n' + pixels)
     (root / 'map.yaml').write_text(
         'image: map.pgm\nresolution: 0.05\norigin: [-10.0, -10.0, 0.0]\n'
         'negate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.196\n')
     print(f'Synthetic navigation test artifacts: {root}', flush=True)
     log = (root / 'navigation.log').open('w')
-    process = subprocess.Popen([
+    launch = [
         'ros2', 'launch', 'tracer_navigation', 'nav2.launch.py',
         f'map_yaml:={root / "map.yaml"}',
         f'local_voxel_decay:={options.voxel_decay:g}',
-    ], stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    ]
+    if options.rooms:
+        annotation_path = root / 'rooms.json'
+        annotation_path.write_text(json.dumps(room_annotations(root)))
+        launch.append(f'room_annotation:={annotation_path}')
+    process = subprocess.Popen(launch, stdout=log, stderr=subprocess.STDOUT,
+                               start_new_session=True)
     rclpy.init(args=[])
     node = rclpy.create_node('tracer_mock_base')
     odom_pub = node.create_publisher(Odometry, '/odom', 10)
@@ -126,6 +140,14 @@ def main():
                 if event.node_name == name and event.current_status == status]
 
     node.create_subscription(BehaviorTreeLog, '/behavior_tree_log', on_tree_log, 10)
+    door_statuses = {}
+    if options.rooms:
+        def on_door_status(msg):
+            door_statuses.update((bytes(item.goal_info.goal_id.uuid), item.status)
+                                 for item in msg.status_list)
+
+        node.create_subscription(GoalStatusArray, '/tracer_navigation/follow_door/_action/status',
+                                 on_door_status, qos_profile_action_status_default)
 
     def tick():
         now = time.monotonic()
@@ -212,6 +234,9 @@ def main():
         print(f'ComputePathToPose succeeded: {path_size} path poses', flush=True)
         navigator = ActionClient(node, NavigateToPose, '/navigate_to_pose')
         assert navigator.wait_for_server(timeout_sec=5)
+        if options.rooms:
+            check_room_navigation(node, navigator, state, door_statuses, event_times)
+            return
         goal = NavigateToPose.Goal()
         goal.pose.header.frame_id = 'map'
         goal.pose.pose.position.x = 2.0
@@ -323,6 +348,71 @@ def main():
         node.destroy_timer(timer)
         node.destroy_node()
         rclpy.shutdown()
+
+
+def room_annotations(root):
+    def points(*pairs):
+        return [{'x': x, 'y': y} for x, y in pairs]
+
+    rooms = {}
+    for name, start, end in [('A', -2.0, 1.0), ('B', 1.0, 2.3), ('C', 2.3, 4.5)]:
+        rooms[name] = points((start, -2), (end, -2), (end, 2), (start, 2))
+    connectors, trajectories = [], {}
+    for source, target, door_x in [('A', 'B', 1.0), ('B', 'C', 2.3)]:
+        forward, reverse = source + target, target + source
+        trajectory = points(*[(door_x + 0.05 * i, 0) for i in range(-8, 9)])
+        trajectories.update({forward: trajectory, reverse: list(reversed(trajectory))})
+        connectors.append({
+            'from': source, 'to': target, 'trajectory_name': forward,
+            'reverse_trajectory_name': reverse,
+            'door_points': points((door_x, -0.7), (door_x, 0.7)),
+        })
+    return {
+        'meta': {'map_pgm': str(root / 'map.pgm'), 'resolution': 0.05, 'origin': [-10, -10, 0]},
+        'rooms': rooms, 'connectors': connectors, 'trajectories': trajectories,
+    }
+
+
+def check_room_navigation(node, navigator, state, door_statuses, event_times):
+    def send(x):
+        goal = NavigateToPose.Goal()
+        goal.pose.header.frame_id = 'map'
+        goal.pose.pose.position.x = x
+        goal.pose.pose.orientation.w = 1.0
+        future = navigator.send_goal_async(goal)
+        assert spin_until(node, future.done, 5) and future.result().accepted
+        handle = future.result()
+        return handle, handle.get_result_async()
+
+    _, same = send(0.15)
+    assert spin_until(node, same.done, 25) and same.result().status == 4, state
+    assert not door_statuses
+    print('Same room used standard navigation without crossing', flush=True)
+
+    _, outside = send(5.5)
+    assert spin_until(node, outside.done, 12) and outside.result().status == 6, state
+    assert abs(state['x'] - 0.15) < 0.02 and not door_statuses, state
+    print('Unmarked goal aborted without a doorway action', flush=True)
+
+    _, across = send(3.35)
+    assert spin_until(node, across.done, 90) and across.result().status == 4, state
+    assert list(door_statuses.values()).count(4) == 2, door_statuses
+    assert abs(state['x'] - 3.35) < 0.02, state
+    prepare_start = event_times('PrepareRegionRoute', 'RUNNING')[-1]
+    prepare_succeeded = event_times('PrepareRegionRoute', 'SUCCESS')[-1]
+    final_planning = [t for t in event_times('ComputePathToPose', 'RUNNING') if t >= prepare_start]
+    assert final_planning and min(final_planning) >= prepare_succeeded
+    print('Two marked doors completed before regular Nav2; final pose reached', flush=True)
+
+    handle, reverse = send(0.15)
+    assert spin_until(node, lambda: 2 in door_statuses.values() and state['v'] > 0.02, 55), state
+    canceled = handle.cancel_goal_async()
+    assert spin_until(node, lambda: canceled.done() and reverse.done(), 8)
+    assert reverse.result().status == 5
+    assert spin_until(node, lambda: 5 in door_statuses.values() and
+                      abs(state['v']) + abs(state['w']) < 1e-6, 4), state
+    print('Cancel propagated to the reverse door crossing and stopped the simulated base',
+          flush=True)
 
 
 if __name__ == '__main__':

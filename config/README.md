@@ -26,7 +26,7 @@
 
 默认单目标导航（RViz 的 **Nav2 Goal** 或 `/navigate_to_pose`）收到目标后等待 3 秒，
 给发令人员留出离开机器人通行区域的时间。随后调用一次
-`/local_costmap/clear_entirely_local_costmap`，收到服务响应后才开始全局路径规划。
+`/local_costmap/clear_entirely_local_costmap`，收到服务响应后才开始区域判断和路径规划。
 清图请求超时会终止本次目标。雷达会继续标记仍在感知范围内的障碍。
 自定义 `default_nav_to_pose_bt_xml` 或 Action 的 `behavior_tree` 字段仍可指定其他行为树。
 
@@ -50,6 +50,39 @@
 位置误差超过 0.75 m 时终止。速度通过 `/cmd_vel_nav` 交给原速度平滑器。
 取消、超时、TF 或里程计失效、局部代价图挡住车体扫掠范围时，节点发零速。
 可通过 `/behavior_tree_log` 中的 `RefineGoalPose` 和 `goal_refinement` 日志观察阶段及结果。
+
+## 区域标注与预设轨迹穿门
+
+用离线的 `map_room_trajectory_annotator.py` 对当前 Nav2 地图标注区域多边形、
+门框和门两侧端点。通过 `--map-pgm`、`--map-yaml` 和 `--out-json` 指定现场文件，
+并用 `--waypoints-yaml` 指定工具同时写出的航点文件。门两侧端点必须分别落在
+`from` 和 `to` 区域内部，且连线穿过标注门框。走廊也可作为独立区域。
+同一对区域若标多扇门，JSON 中每条方向轨迹都要使用独立名称。工具默认按区域名生成轨迹名，
+同一区域对重复保存前需为各门保留独立轨迹及引用。
+
+```bash
+ros2 launch tracer_navigation nav2.launch.py \
+  map_yaml:=/path/to/map.yaml room_annotation:=/path/to/map_annotation.json
+```
+
+组合入口 `navigation.launch.py` 接受相同参数。留空 `room_annotation` 时沿用常规单目标导航。
+标注文件可移到其他目录，地图图像名、分辨率、原点必须匹配。本工具按零旋转的地图原点标注。
+修改标注文件后重启。区域之间允许留出门槛空隙，导航任务的起点、终点和门入口/出口
+都必须能唯一归属到某个区域。
+
+默认 `NavigateToPose` 行为树的 `PrepareRegionRoute` 节点读取最新 TF 并判区。
+同区直接进入常规导航。跨区选择穿门次数最少的有向路线，每次用 NavFn/DWB 到达
+当前区域的门入口附近，再用已有位姿微调精确对准。随后以低速 Pure Pursuit
+跟踪标注的直线轨迹，使用原速度平滑器和局部代价地图的扫掠足迹碰撞检查。
+每次出口停车后按实测 TF 重新判区。到达目标区域后才进入原 Nav2 子树及终点微调。
+
+入口路径越出起始区域、门口受阻、定位失效、出口区域不符或找不到连接时，本次任务失败。
+取消父目标会取消正在执行的穿门子动作。日志可查 `PrepareRegionRoute`、`region_navigation`
+和 `goal_refinement`。通过 Action 自行替换行为树时，需要在常规导航之前调用
+`/tracer_navigation/prepare_region_route`；此接入点用于单目标 `NavigateToPose`。
+最后一段由原 Nav2 全局规划器规划，区域多边形不会被写入代价地图。
+
+隔离仿真可用 `python3 test/smoke_navigation.py --rooms`。
 
 ## 局部体素衰减
 

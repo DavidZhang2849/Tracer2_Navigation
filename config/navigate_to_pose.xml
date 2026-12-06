@@ -16,6 +16,9 @@
                                     service_name="local_costmap/clear_entirely_local_costmap"
                                     server_timeout="2000"/>
               </Delay>
+              <NavigateToPose name="PrepareRegionRoute" goal="{goal}"
+                              server_name="/tracer_navigation/prepare_region_route"
+                              server_timeout="2000"/>
               <SubTree ID="MainTree" __shared_blackboard="true"/>
               <NavigateToPose name="RefineGoalPose" goal="{goal}"
                               server_name="/tracer_navigation/refine_goal_pose"
