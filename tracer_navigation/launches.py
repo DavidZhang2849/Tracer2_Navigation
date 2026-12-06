@@ -32,6 +32,19 @@ def boolean(context, key):
     return text == 'true'
 
 
+def resolve_room_annotation(context, hardware, map_yaml):
+    annotation = LaunchConfiguration('room_annotation', default='auto').perform(context)
+    if annotation == 'auto':
+        maps = hardware['maps']
+        if Path(map_yaml) != Path(maps['yaml']).expanduser().resolve():
+            return ''
+        annotation = maps.get('room_annotation') or ''
+    if annotation:
+        annotation = str(Path(annotation).expanduser().resolve())
+        RoomMap.load(annotation, map_yaml)
+    return annotation
+
+
 def include(name, **arguments):
     return GroupAction(actions=[IncludeLaunchDescription(
         PythonLaunchDescriptionSource(str(share() / 'launch' / f'{name}.launch.py')),
@@ -106,7 +119,7 @@ def description(component):
                          'publish_robot_model': 'true', 'model_joint_states': '',
                          'state_file': ''},
         'nav2': {'map_yaml': '', 'autostart': 'true',
-                 'room_annotation': '',
+                 'room_annotation': 'auto',
                  'local_voxel_decay': 'auto',
                  'nav2_config': str(root / 'config' / 'nav2_humble.yaml')},
         'navigation': {'map': '', 'map_yaml': '', 'start_base': 'true',
@@ -117,7 +130,7 @@ def description(component):
                        'publish_robot_model': 'true', 'model_joint_states': '',
                        'localization_config': str(root / 'config' / 'localization.yaml'),
                        'nav2_config': str(root / 'config' / 'nav2_humble.yaml'),
-                       'room_annotation': '',
+                       'room_annotation': 'auto',
                        'local_voxel_decay': 'auto',
                        'state_file': ''},
     }
@@ -242,10 +255,7 @@ def actions(context, component):
                                parameters=[{'use_sim_time': use_sim_time}]))
         return result
     if component == 'nav2':
-        annotation = LaunchConfiguration('room_annotation', default='').perform(context)
-        if annotation:
-            annotation = str(Path(annotation).expanduser().resolve())
-            RoomMap.load(annotation, map_yaml)
+        annotation = resolve_room_annotation(context, hardware, map_yaml)
         params = nav2_parameters(read_yaml(value(context, 'nav2_config')),
                                  hardware, use_sim_time)
         params['bt_navigator']['ros__parameters'].setdefault(
@@ -290,7 +300,8 @@ def actions(context, component):
         filter_params = obstacle_filter_parameters(hardware, use_sim_time)
         result = [
             LogInfo(msg=f'Tracer Nav2 map={map_yaml}, cloud={filter_params["output_topic"]}, '
-                        f'odom={topics["odom"]}, cmd_vel={topics["cmd_vel"]}'),
+                        f'odom={topics["odom"]}, cmd_vel={topics["cmd_vel"]}, '
+                        f'room_annotation={annotation or "(disabled)"}'),
             Node(package='tracer_navigation', executable='obstacle_height_filter',
                  name='obstacle_height_filter', parameters=[filter_params], output='screen'),
             Node(package='tracer_navigation', executable='region_navigation',
@@ -341,9 +352,7 @@ def actions(context, component):
         # Check maps before starting any hardware process.
         map_path = value(context, 'map') or hardware['maps']['pcd']
         Path(map_path).expanduser().resolve(strict=True)
-        annotation = LaunchConfiguration('room_annotation', default='').perform(context)
-        if annotation:
-            RoomMap.load(annotation, map_yaml)
+        annotation = resolve_room_annotation(context, hardware, map_yaml)
         result = []
         if boolean(context, 'start_base'):
             result.append(include('base', **common))

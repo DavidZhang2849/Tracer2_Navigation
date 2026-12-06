@@ -65,7 +65,10 @@ ros2 launch tracer_navigation nav2.launch.py \
   map_yaml:=/path/to/map.yaml room_annotation:=/path/to/map_annotation.json
 ```
 
-组合入口 `navigation.launch.py` 接受相同参数。留空 `room_annotation` 时沿用常规单目标导航。
+使用默认地图时，`nav2.launch.py` 和 `navigation.launch.py` 会从
+[`hardware.yaml`](hardware.yaml) 的 `maps.room_annotation` 自动加载标注。
+切换到其他地图时，可传入该地图对应的 `room_annotation:=/path/to/map_annotation.json`。
+显式传入 `room_annotation:=''` 可关闭区域与穿门导航。
 标注文件可移到其他目录，地图图像名、分辨率、原点必须匹配。本工具按零旋转的地图原点标注。
 修改标注文件后重启。区域之间允许留出门槛空隙，导航任务的起点、终点和门入口/出口
 都必须能唯一归属到某个区域。

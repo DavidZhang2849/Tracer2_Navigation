@@ -39,6 +39,7 @@ obstacle_filter:
 maps:
   pcd: /home/steno/maps/home_new.pcd
   yaml: /home/steno/maps/nav2/home_new.yaml
+  room_annotation: /home/steno/maps/map_annotation/home_new_annotation.json
 localization:
   # Global-search sensor height above floor; adjust if base_link is above floor.
   global_sensor_height_m: 0.396
