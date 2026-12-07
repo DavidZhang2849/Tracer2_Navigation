@@ -25,6 +25,7 @@ setup(
     entry_points={'console_scripts': [
         'doctor = tracer_navigation.doctor:main',
         'goal_refinement = tracer_navigation.goal_refinement:main',
+        'map_room_trajectory_annotator = tracer_navigation.map_room_trajectory_annotator:main',
         'navigation_check = tracer_navigation.navigation_check:main',
         'obstacle_height_filter = tracer_navigation.obstacle_filter:main',
         'region_navigation = tracer_navigation.region_navigation:main',
