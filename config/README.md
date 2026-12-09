@@ -47,9 +47,9 @@
 
 ## 区域标注与预设轨迹穿门
 
-用离线的 `map_room_trajectory_annotator.py` 对当前 Nav2 地图标注区域多边形、
-门框和门两侧端点。通过 `--map-pgm`、`--map-yaml` 和 `--out-json` 指定现场文件，
-并用 `--waypoints-yaml` 指定工具同时写出的航点文件。门两侧端点必须分别落在
+用离线的 `map_room_trajectory_annotator` 对当前 Nav2 地图标注区域多边形、
+门框和门两侧端点。工具从 `--map-yaml` 读取地图图像，可用 `--map-pgm` 指定图像，
+通过 `--out-json` 指定标注文件。门两侧端点必须分别落在
 `from` 和 `to` 区域内部，且连线穿过标注门框。走廊也可作为独立区域。
 同一对区域若标多扇门，JSON 中每条方向轨迹都要使用独立名称。工具默认按区域名生成轨迹名，
 同一区域对重复保存前需为各门保留独立轨迹及引用。
@@ -87,6 +87,29 @@ ros2 launch tracer_navigation nav2.launch.py \
 最后一段由原 Nav2 全局规划器规划，区域多边形不会被写入代价地图。
 
 隔离仿真可用 `python3 test/smoke_navigation.py --rooms`。
+
+## GPSR 精确航点标注
+
+在有图形桌面的机器上启动标注器。它使用 Matplotlib、NumPy 和 PyYAML。
+
+```bash
+ros2 run tracer_navigation map_room_trajectory_annotator \
+  --map-yaml /path/to/map.yaml \
+  --out-json /path/to/map_annotation.json \
+  --waypoints-yaml /path/to/waypoints.yaml
+```
+
+选择 `3) set_waypoint`，输入新航点名或选已有航点，填写可选的自然语言别名。
+在地图上先点机器人最终停靠位置，再点车头朝向方向。工具随即保存米制的
+`pose: {x, y, yaw}`，航向用弧度，地图上显示一个位置和一个方向箭头。
+编辑已有航点时，别名输入留空会保留原值。已有旧版双位姿文件在保存时转成
+GPSR 格式，优先取已标定的 `pid_pose`，其次取已标定的 `nav_pose`。
+未标定航点保存为 `pose: null`。
+
+让 GPSR 规划器和执行器通过 `waypoints_file` 读取这份 YAML。执行器将唯一位姿
+作为 `NavigateToPose` 目标，默认行为树先常规导航，再比例微调位置并原地转到
+指定航向。启用区域导航时，先把航点标在恰好一个区域的内部。
+航点名、别名及默认出口约定见 [GPSR 航点格式](../docs/gpsr/README.md#航点文件格式与地点名称)。
 
 ## 局部体素衰减
 
