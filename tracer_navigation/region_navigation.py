@@ -20,7 +20,11 @@ from tf2_geometry_msgs import do_transform_pose
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from .door_route import RoomMap
-from .goal_refinement import planar_pose
+from .goal_refinement import DOOR_POSITION_TOLERANCE, DOOR_YAW_TOLERANCE, planar_pose
+from .refinement_control import yaw_error
+
+
+DOOR_ENTRY_ALIGNMENT_ATTEMPTS = 3
 
 
 class RouteInterrupted(Exception):
@@ -68,6 +72,7 @@ class RegionNavigation(Node):
             self.listener = TransformListener(self.buffer, self)
             self.compute = ActionClient(self, ComputePathToPose, 'compute_path_to_pose')
             self.follow = ActionClient(self, FollowPath, 'follow_path')
+            self.position = ActionClient(self, NavigateToPose, '/tracer_navigation/position_door_entry')
             self.align = ActionClient(self, NavigateToPose, '/tracer_navigation/refine_goal_pose')
             self.cross = ActionClient(self, FollowPath, '/tracer_navigation/follow_door')
             self.create_subscription(GoalStatusArray, 'navigate_to_pose/_action/status',
@@ -167,10 +172,26 @@ class RegionNavigation(Node):
             await self.run_child(handle, self.follow, FollowPath.Goal(
                 path=plan, controller_id='FollowPath'), 120.0, 'door approach tracking')
 
-        # Confirm the final alignment segment lies within the source room as well.
-        self.rooms.check_approach(door.source, [self.robot_pose()[:2], door.points[0]])
-        await self.run_child(handle, self.align, NavigateToPose.Goal(pose=entry),
-                             65.0, 'door entry alignment')
+        pose = self.robot_pose()
+        for attempt in range(1, DOOR_ENTRY_ALIGNMENT_ATTEMPTS + 1):
+            self.rooms.check_approach(door.source, [pose[:2], door.points[0]])
+            await self.run_child(handle, self.position, NavigateToPose.Goal(pose=entry),
+                                 65.0, 'door entry positioning')
+            pose = self.robot_pose()
+            if math.dist(pose[:2], door.points[0]) <= DOOR_POSITION_TOLERANCE:
+                self.rooms.check_approach(door.source, [pose[:2], door.points[0]])
+                await self.run_child(handle, self.align, NavigateToPose.Goal(pose=entry),
+                                     65.0, 'door entry yaw refinement')
+                pose = self.robot_pose()
+            distance = math.dist(pose[:2], door.points[0])
+            heading_error = yaw_error(door.yaw, pose[2])
+            if distance <= DOOR_POSITION_TOLERANCE and abs(heading_error) <= DOOR_YAW_TOLERANCE:
+                break
+            error = (f'{door.name}: door entry XY error {distance:.3f} m, '
+                     f'yaw error {heading_error:.3f} rad')
+            if attempt == DOOR_ENTRY_ALIGNMENT_ATTEMPTS:
+                raise ValueError(f'{error} after {attempt} alignment attempts')
+            self.get_logger().warning(f'{error}; retrying entry alignment')
 
         self.get_logger().info(f'Following marked trajectory {door.name}')
         path = Path(header=entry.header, poses=[

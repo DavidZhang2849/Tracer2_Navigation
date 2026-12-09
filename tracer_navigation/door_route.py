@@ -26,7 +26,8 @@ def dot(a, b):
 
 def orientation(a, b, c):
     area = cross(difference(b, a), difference(c, a))
-    return (area > _EPSILON) - (area < -_EPSILON)
+    # Coordinates returned by the TF pose transform can be NumPy scalars.
+    return int(area > _EPSILON) - int(area < -_EPSILON)
 
 
 def on_segment(a, b, point):

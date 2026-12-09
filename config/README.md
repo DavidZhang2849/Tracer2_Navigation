@@ -35,19 +35,13 @@
 
 ### 到点后的比例微调
 
-默认单目标行为树在 `FollowPath` 成功后启动 `RefineGoalPose`。RViz **Nav2 Goal**
-和 `/navigate_to_pose` 请求中的原始 `pose` 会作为 `pid_pose` 传给微调节点，
-因此即使 NavFn 选择邻近的可达路径终点，微调也以原始目标为准。
+默认单目标行为树在 `FollowPath` 成功后启动 `RefineGoalPose`。等轮式里程计确认底盘停稳，
+`pid_pose` 的 XY 取当前 TF 中 Nav2 实际停下的位置，yaw 取导航请求的目标朝向。
+微调期间线速度保持为零，角速度按 yaw 的最短角差计算，默认以 0.02 rad 为达标阈值。
 常规导航沿用 XY 0.25 m 和 yaw 0.25 rad 的到点容差，微调成功后才返回总任务成功。
 
-1. **接近位置。** 用车头方向上的位置误差投影乘以线速度比例系数，用指向目标点的
-   方位角误差乘以角速度比例系数。
-2. **原地对向。** 距离误差首次进入 0.01 m 后锁定此阶段。等平移停稳后，
-   线速度保持为零，角速度只依据最终 yaw 的最短角差。默认以 0.02 rad 为达标阈值。
-
-参数位于 `nav2_humble.yaml` 的 `goal_refinement.ros__parameters`，
-重启 Nav2 后读取。默认微调限速为 0.08 m/s 和 0.35 rad/s，最多执行 60 秒，
-位置误差超过 0.75 m 时终止。速度通过 `/cmd_vel_nav` 交给原速度平滑器。
+参数位于 `nav2_humble.yaml` 的 `goal_refinement.ros__parameters`，重启 Nav2 后读取。
+默认角速度上限为 0.35 rad/s，最多执行 60 秒。速度通过 `/cmd_vel_nav` 交给原速度平滑器。
 取消、超时、TF 或里程计失效、局部代价图挡住车体扫掠范围时，节点发零速。
 可通过 `/behavior_tree_log` 中的 `RefineGoalPose` 和 `goal_refinement` 日志观察阶段及结果。
 
@@ -75,11 +69,18 @@ ros2 launch tracer_navigation nav2.launch.py \
 
 默认 `NavigateToPose` 行为树的 `PrepareRegionRoute` 节点读取最新 TF 并判区。
 同区直接进入常规导航。跨区选择穿门次数最少的有向路线，每次用 NavFn/DWB 到达
-当前区域的门入口附近，再用已有位姿微调精确对准。随后以低速 Pure Pursuit
-跟踪标注的直线轨迹，使用原速度平滑器和局部代价地图的扫掠足迹碰撞检查。
+当前区域的门入口附近，再通过 `/tracer_navigation/position_door_entry` 到达入口 XY 并停稳。
+随后调用 `/tracer_navigation/refine_goal_pose`，以停稳位置为 `pid_pose` 的 XY，只原地转向。
+转向完成后重新读取 TF，确认入口的 XY 误差不超过 0.04 m、朝向误差不超过 0.12 rad。
+超差时可在当前区域内重走定位、停稳和转向流程，最多重试两次。满足入口容差后以低速 Pure Pursuit
+跟踪标注的直线轨迹，速度仍经 `/cmd_vel_nav` 交给速度平滑器。从入口对准后开始前进，
+到进入出口的 0.04 m 位置容差为止，这一段跳过局部代价地图的扫掠足迹检查，
+因此临时进入该段的障碍物也不会触发这一检查。入口对准、出口需要的原地对向和常规导航
+都检查局部代价地图。
 每次出口停车后按实测 TF 重新判区。到达目标区域后才进入原 Nav2 子树及终点微调。
 
-入口路径越出起始区域、门口受阻、定位失效、出口区域不符或找不到连接时，本次任务失败。
+入口路径越出起始区域、定位或里程计失效、偏离穿门轨迹、超时、出口区域不符或找不到连接时，
+本次任务失败。
 取消父目标会取消正在执行的穿门子动作。日志可查 `PrepareRegionRoute`、`region_navigation`
 和 `goal_refinement`。通过 Action 自行替换行为树时，需要在常规导航之前调用
 `/tracer_navigation/prepare_region_route`；此接入点用于单目标 `NavigateToPose`。

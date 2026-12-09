@@ -1,8 +1,14 @@
+import asyncio
 import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
+from geometry_msgs.msg import PoseStamped
+import numpy as np
 import pytest
 
 from tracer_navigation.door_route import DoorLine, RoomMap
+from tracer_navigation.region_navigation import RegionNavigation
 
 
 def polygon(*points):
@@ -32,9 +38,11 @@ def annotation():
     }
 
 
-def test_routing_uses_directed_doors_and_rechecks_after_each_exit(annotation):
+@pytest.mark.parametrize('goal_xy', [(3.0, 0.0), (np.float64(3.0), np.float64(0.0))],
+                         ids=['map-goal', 'transformed-goal'])
+def test_routing_uses_directed_doors_and_rechecks_after_each_exit(annotation, goal_xy):
     rooms = RoomMap(annotation)
-    destination = rooms.room_at((3, 0))
+    destination = rooms.room_at(goal_xy)
     first = rooms.next_door(rooms.room_at((0, 0)), destination)
     assert first.name == 'AB'
     after_first = rooms.room_at(first.points[-1])
@@ -56,6 +64,30 @@ def test_unmarked_boundary_and_overlapping_regions_are_rejected(annotation):
                                              (0.2, 0.2), (-0.2, 0.2))
     with pytest.raises(ValueError, match='exactly one'):
         RoomMap(annotation).room_at((0, 0))
+
+
+@pytest.mark.parametrize('recovers', [True, False])
+def test_door_waits_for_xy_to_recover_after_entry_rotation(annotation, recovers):
+    rooms = RoomMap(annotation)
+    door = rooms.next_door('B', 'A')
+    aligned = (*door.points[0], door.yaw)
+    drifted = (aligned[0] - 0.114, aligned[1], aligned[2] + 0.018)
+    poses = [aligned, aligned, drifted] + ([aligned, aligned] if recovers else [drifted, drifted])
+    node = SimpleNamespace(
+        rooms=rooms, position='position', align='align', cross='cross', run_child=AsyncMock(),
+        get_logger=Mock(), stamped_pose=Mock(side_effect=lambda *_: PoseStamped()),
+        robot_pose=Mock(side_effect=poses),
+    )
+
+    crossing = RegionNavigation.cross_door(node, object(), aligned, door)
+    if recovers:
+        asyncio.run(crossing)
+    else:
+        with pytest.raises(ValueError, match='0.114 m.*after 3 alignment attempts'):
+            asyncio.run(crossing)
+    assert [call.args[1] for call in node.run_child.await_args_list] == (
+        ['position', 'align', 'position', 'align', 'cross'] if recovers else
+        ['position', 'align', 'position', 'position'])
 
 
 def test_approach_cannot_shortcut_across_concave_boundary():

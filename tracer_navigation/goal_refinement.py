@@ -1,4 +1,4 @@
-"""Share guarded low-speed control between goal refinement and doorway tracking."""
+"""Share low-speed control between goal refinement and marked doorway tracking."""
 
 from dataclasses import dataclass, field, fields
 import math
@@ -25,7 +25,7 @@ from rclpy.time import Time
 from tf2_geometry_msgs import do_transform_pose
 from tf2_ros import Buffer, TransformException, TransformListener
 
-from .door_route import DoorLine
+from .door_route import DoorLine, RoomMap
 from .refinement_control import motion_is_clear, ProportionalRefinement, RefinementParameters
 from .refinement_control import yaw_error
 
@@ -50,7 +50,7 @@ def planar_pose(position, orientation):
 @dataclass
 class RefinementGoal:
     handle: ServerGoalHandle
-    controller: ProportionalRefinement | None
+    positioning: bool = False
     door: DoorLine | None = None
     started: float = field(default_factory=time.monotonic)
     finished: Future = field(default_factory=Future)
@@ -73,9 +73,19 @@ class GoalRefinement(Node):
             entry.name: startup_parameter(entry.name, getattr(defaults, entry.name))
             for entry in fields(defaults)
         })
+        self.controller = ProportionalRefinement(self.parameters)
         self.map_frame = startup_parameter('map_frame', 'map')
         self.base_frame = startup_parameter('base_frame', 'base_link')
         odom_topic = startup_parameter('odom_topic', '/odom')
+        annotation = startup_parameter('annotation', '')
+        map_yaml = startup_parameter('map_yaml', '')
+        rooms = RoomMap.load(annotation, map_yaml) if annotation else None
+        self.marked_door_lines = set()
+        if rooms is not None:
+            self.marked_door_lines = {
+                DoorLine.from_points(door.points)
+                for doors in rooms.outgoing.values() for door in doors
+            }
         self.tf_buffer = Buffer(cache_time=Duration(seconds=600.0))
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.velocity = self.create_publisher(Twist, 'cmd_vel', 1)
@@ -103,6 +113,11 @@ class GoalRefinement(Node):
         self.action_server = ActionServer(
             self, NavigateToPose, '/tracer_navigation/refine_goal_pose', self.execute,
             goal_callback=self.accept_goal, handle_accepted_callback=self.start_goal,
+            cancel_callback=lambda _: CancelResponse.ACCEPT)
+        self.entry_server = ActionServer(
+            self, NavigateToPose, '/tracer_navigation/position_door_entry', self.execute,
+            goal_callback=self.accept_goal,
+            handle_accepted_callback=lambda handle: self.start_goal(handle, positioning=True),
             cancel_callback=lambda _: CancelResponse.ACCEPT)
         self.door_server = ActionServer(
             self, FollowPath, '/tracer_navigation/follow_door', self.execute_door,
@@ -133,8 +148,8 @@ class GoalRefinement(Node):
             return GoalResponse.REJECT
         return GoalResponse.ACCEPT
 
-    def start_goal(self, handle):
-        self.active = RefinementGoal(handle, ProportionalRefinement(self.parameters))
+    def start_goal(self, handle, *, positioning=False):
+        self.active = RefinementGoal(handle, positioning=positioning)
         handle.execute()
 
     def door_line(self, path):
@@ -156,7 +171,7 @@ class GoalRefinement(Node):
         return GoalResponse.ACCEPT
 
     def start_door(self, handle):
-        self.active = RefinementGoal(handle, None, door=self.door_line(handle.request.path))
+        self.active = RefinementGoal(handle, door=self.door_line(handle.request.path))
         handle.execute()
 
     async def execute(self, _handle):
@@ -237,10 +252,9 @@ class GoalRefinement(Node):
         return (motion_is_clear(costmap, footprint, pose, *command) and
                 motion_is_clear(costmap, footprint, pose, *measured))
 
-    def stopped(self, goal, now, *, linear_only=False):
+    def stopped(self, goal, now):
         twist = self.odometry.twist.twist
-        if (math.hypot(twist.linear.x, twist.linear.y) > 0.005 or
-                (not linear_only and abs(twist.angular.z) > 0.01)):
+        if math.hypot(twist.linear.x, twist.linear.y) > 0.005 or abs(twist.angular.z) > 0.01:
             goal.stopped_since = None
             return False
         if goal.stopped_since is None:
@@ -299,48 +313,53 @@ class GoalRefinement(Node):
             self.follow_door(goal, pose, measured, now)
             return
         if goal.target is None:
+            self.velocity.publish(Twist())
+            if not self.stopped(goal, now):
+                return
             target = self.goal_in_map(goal.handle.request.pose)
-            self.get_logger().info(
-                f'Refinement starting for pid_pose ({target[0]:.3f}, {target[1]:.3f}, '
-                f'yaw {target[2]:.3f}) in {self.map_frame}')
+            if goal.positioning:
+                self.get_logger().info(f'Positioning at door entry ({target[0]:.3f}, '
+                                       f'{target[1]:.3f}) in {self.map_frame}')
+            else:
+                # Keep Nav2's settled XY and take the requested goal's heading.
+                target = (*pose[:2], target[2])
+                self.get_logger().info(
+                    f'Refinement starting for pid_pose ({target[0]:.3f}, {target[1]:.3f}, '
+                    f'yaw {target[2]:.3f}) in {self.map_frame}')
             goal.target = target
 
-        was_rotating = goal.controller.position_reached
-        linear, angular, distance, yaw_error = goal.controller.command(pose, goal.target)
-        rotating = goal.controller.position_reached
+        distance = math.dist(pose[:2], goal.target[:2])
         if distance > self.parameters.max_position_error:
-            self.finish(goal, f'pid_pose is {distance:.3f} m away, outside the refinement range')
+            self.finish(goal, f'target is {distance:.3f} m away, outside the control range')
             return
-        if rotating and not was_rotating:
-            goal.waiting_for_stop = True
-            goal.stopped_since = None
-            self.get_logger().info(f'Refinement position reached at {distance:.3f} m. '
-                                   'Holding position for final rotation.')
-        if goal.waiting_for_stop:
-            self.velocity.publish(Twist())
-            if not self.stopped(goal, now, linear_only=rotating):
+        if goal.positioning:
+            tolerance = min(self.parameters.position_tolerance, DOOR_POSITION_TOLERANCE)
+            if distance > tolerance:
+                self.command_motion(goal, *self.controller.approach_command(pose, goal.target),
+                                    measured)
                 return
-            goal.waiting_for_stop = False
-            goal.stopped_since = None
-
-        if rotating and abs(yaw_error) <= self.parameters.yaw_tolerance:
-            if self.stopped(goal, now):
-                self.finish(goal, f'final XY error {distance:.3f} m, yaw error {yaw_error:.3f} rad',
-                            success=True)
-            else:
-                self.velocity.publish(Twist())
-            return
-        goal.stopped_since = None
-        self.command_motion(goal, linear, angular, measured)
+            reason = f'stopped at the marked door entry with XY error {distance:.3f} m'
+        else:
+            heading_error = yaw_error(goal.target[2], pose[2])
+            if abs(heading_error) > self.parameters.yaw_tolerance:
+                self.command_motion(goal, *self.controller.rotation_command(heading_error), measured)
+                return
+            reason = f'final XY error {distance:.3f} m, yaw error {heading_error:.3f} rad'
+        if self.stopped(goal, now):
+            self.finish(goal, reason, success=True)
+        else:
+            self.velocity.publish(Twist())
 
     def follow_door(self, goal, pose, measured, now):
         line = goal.door
         along, lateral = line.project(pose[:2])
         heading_error = yaw_error(line.yaw, pose[2])
         if goal.waiting_for_stop:
-            if (math.dist(pose[:2], line.start) > DOOR_POSITION_TOLERANCE or
+            entry_distance = math.dist(pose[:2], line.start)
+            if (entry_distance > DOOR_POSITION_TOLERANCE or
                     abs(heading_error) > DOOR_YAW_TOLERANCE):
-                self.finish(goal, 'robot is not aligned at the marked door entry')
+                self.finish(goal, 'robot is not aligned at the marked door entry '
+                            f'(XY error {entry_distance:.3f} m, yaw error {heading_error:.3f} rad)')
                 return
             self.velocity.publish(Twist())
             if not self.stopped(goal, now):
@@ -371,11 +390,14 @@ class GoalRefinement(Node):
             linear = min(self.parameters.max_linear_speed, 0.10, max(0.02, distance * 0.5))
             angular = 2.0 * linear * math.sin(alpha) / max(0.05, math.hypot(dx, dy))
         limit = self.parameters.max_angular_speed
-        self.command_motion(goal, linear, max(-limit, min(limit, angular)), measured)
+        crossing = (linear > 0.0 and -DOOR_POSITION_TOLERANCE <= along < line.length and
+                    line in self.marked_door_lines)
+        self.command_motion(goal, linear, max(-limit, min(limit, angular)), measured,
+                            check_costmap=not crossing)
 
-    def command_motion(self, goal, linear, angular, measured):
+    def command_motion(self, goal, linear, angular, measured, *, check_costmap=True):
         goal.stopped_since = None
-        if not self.check_motion((linear, angular), measured):
+        if check_costmap and not self.check_motion((linear, angular), measured):
             self.finish(goal, 'local costmap blocks the swept footprint')
             return
         command = Twist()
@@ -396,6 +418,7 @@ def main(args=None):
         if node.active is not None and rclpy.ok():
             node.velocity.publish(Twist())
         node.door_server.destroy()
+        node.entry_server.destroy()
         node.action_server.destroy()
         node.destroy_node()
         rclpy.try_shutdown()

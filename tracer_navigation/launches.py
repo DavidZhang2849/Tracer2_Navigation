@@ -310,7 +310,9 @@ def actions(context, component):
                      'base_frame': frames['base'], 'use_sim_time': use_sim_time,
                  }], output='screen'),
             Node(package='tracer_navigation', executable='goal_refinement',
-                 name='goal_refinement', parameters=[generated],
+                 name='goal_refinement', parameters=[generated, {
+                     'annotation': annotation, 'map_yaml': map_yaml,
+                 }],
                  remappings=[('cmd_vel', '/cmd_vel_nav')], output='screen'),
         ]
         if decay_log:

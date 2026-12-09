@@ -289,18 +289,17 @@ def main():
         assert event_times('FollowPath', 'SUCCESS')[-1] <= refine_start
         assert event_times('RefineGoalPose', 'SUCCESS')
         refine_commands = [(t, v, w) for t, v, w in raw_commands if t >= refine_start]
-        last_translation = max(t for t, v, _ in refine_commands if abs(v) > 0.001)
-        rotation_start = next(t for t, v, w in refine_commands
-                              if t > last_translation and v == 0 and abs(w) > 0.01)
+        assert all(v == 0 for _, v, _ in refine_commands), refine_commands
+        rotation_start = next(t for t, _, w in refine_commands if abs(w) > 0.01)
         rotation_commands = [(v, w) for t, v, w in smoothed_commands if t >= rotation_start]
         assert any(abs(w) > 0.01 for _, w in rotation_commands)
         assert all(v == 0 for v, _ in rotation_commands), rotation_commands
         final_position = [state['x'], state['y']]
         position_error = math.hypot(state['x'] - 1.5, state['y'])
         yaw_error = abs(math.remainder(state['yaw'] - target_yaw, math.tau))
-        assert position_error <= 0.015 and yaw_error <= 0.023, state
-        print(f'Fine position and in-place yaw reached: {position_error:.4f} m, '
-              f'{yaw_error:.4f} rad', flush=True)
+        assert position_error <= 0.26 and yaw_error <= 0.023, state
+        print(f'In-place yaw reached: {yaw_error:.4f} rad, '
+              f'Nav2 position error {position_error:.4f} m', flush=True)
 
         def start_turn(offset):
             goal = NavigateToPose.Goal()
@@ -374,11 +373,12 @@ def room_annotations(root):
 
 
 def check_room_navigation(node, navigator, state, door_statuses, event_times):
-    def send(x):
+    def send(x, frame='map', yaw=0.0):
         goal = NavigateToPose.Goal()
-        goal.pose.header.frame_id = 'map'
+        goal.pose.header.frame_id = frame
         goal.pose.pose.position.x = x
-        goal.pose.pose.orientation.w = 1.0
+        goal.pose.pose.orientation.z = math.sin(yaw / 2)
+        goal.pose.pose.orientation.w = math.cos(yaw / 2)
         future = navigator.send_goal_async(goal)
         assert spin_until(node, future.done, 5) and future.result().accepted
         handle = future.result()
@@ -386,23 +386,26 @@ def check_room_navigation(node, navigator, state, door_statuses, event_times):
 
     _, same = send(0.15)
     assert spin_until(node, same.done, 25) and same.result().status == 4, state
-    assert not door_statuses
+    same_position = state['x'], state['y']
+    assert math.dist(same_position, (0.15, 0.0)) <= 0.26 and not door_statuses, state
     print('Same room used standard navigation without crossing', flush=True)
 
     _, outside = send(5.5)
     assert spin_until(node, outside.done, 12) and outside.result().status == 6, state
-    assert abs(state['x'] - 0.15) < 0.02 and not door_statuses, state
+    assert math.dist((state['x'], state['y']), same_position) < 0.01 and not door_statuses, state
     print('Unmarked goal aborted without a doorway action', flush=True)
 
-    _, across = send(3.35)
+    # Face the door when starting the subsequent reverse cancellation test.
+    _, across = send(3.35, frame='odom', yaw=math.pi)
     assert spin_until(node, across.done, 90) and across.result().status == 4, state
     assert list(door_statuses.values()).count(4) == 2, door_statuses
-    assert abs(state['x'] - 3.35) < 0.02, state
+    assert math.dist((state['x'], state['y']), (3.35, 0.0)) <= 0.26, state
+    assert abs(math.remainder(state['yaw'] - math.pi, math.tau)) <= 0.023, state
     prepare_start = event_times('PrepareRegionRoute', 'RUNNING')[-1]
     prepare_succeeded = event_times('PrepareRegionRoute', 'SUCCESS')[-1]
     final_planning = [t for t in event_times('ComputePathToPose', 'RUNNING') if t >= prepare_start]
     assert final_planning and min(final_planning) >= prepare_succeeded
-    print('Two marked doors completed before regular Nav2; final pose reached', flush=True)
+    print('Transformed odom goal passed two marked doors and reached the final pose', flush=True)
 
     handle, reverse = send(0.15)
     assert spin_until(node, lambda: 2 in door_statuses.values() and state['v'] > 0.02, 55), state

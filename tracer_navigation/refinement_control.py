@@ -36,25 +36,21 @@ def yaw_error(target, current):
 class ProportionalRefinement:
     def __init__(self, parameters):
         self.parameters = parameters
-        self.position_reached = False
 
-    def command(self, current, target):
+    def approach_command(self, current, target):
         x, y, yaw = current
         dx, dy = target[0] - x, target[1] - y
-        distance = math.hypot(dx, dy)
-        error = yaw_error(target[2], yaw)
         p = self.parameters
-        self.position_reached |= distance <= p.position_tolerance
-        if self.position_reached:
-            linear = 0.0
-            angular = p.final_yaw_kp * error if abs(error) > p.yaw_tolerance else 0.0
-        else:
-            forward_error = dx * math.cos(yaw) + dy * math.sin(yaw)
-            linear = p.linear_kp * forward_error
-            angular = p.approach_yaw_kp * yaw_error(math.atan2(dy, dx), yaw)
+        forward_error = dx * math.cos(yaw) + dy * math.sin(yaw)
+        linear = p.linear_kp * forward_error
+        angular = p.approach_yaw_kp * yaw_error(math.atan2(dy, dx), yaw)
         linear = max(-p.max_linear_speed, min(p.max_linear_speed, linear))
         angular = max(-p.max_angular_speed, min(p.max_angular_speed, angular))
-        return linear, angular, distance, error
+        return linear, angular
+
+    def rotation_command(self, error):
+        limit = self.parameters.max_angular_speed
+        return 0.0, max(-limit, min(limit, self.parameters.final_yaw_kp * error))
 
 
 def polygon_hits_cells(polygon, cell_centers, margin):

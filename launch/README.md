@@ -37,8 +37,8 @@ ros2 launch tracer_navigation navigation.launch.py start_base:=false start_lidar
 
 ```bash
 ros2 launch tracer_navigation navigation.launch.py \
-  map:=/home/steno/maps/home_new.pcd \
-  map_yaml:=/home/steno/maps/nav2/home_new.yaml \
+  map:=/home/steno/maps/home.pcd \
+  map_yaml:=/home/steno/maps/nav2/home.yaml \
   hardware_config:=/home/steno/agilex_tracer_ros2_ws/src/tracer_navigation/config/hardware.yaml \
   rviz:=true
 ```
