@@ -66,7 +66,7 @@ class WaypointAnnotationTest(unittest.TestCase):
         self.assertEqual(self.target.read_bytes(), original)
         self.assertEqual(list(self.tool.waypoints_data["waypoints"]), ["living_room"])
 
-    def test_load_legacy_uses_precise_pose_and_preserves_null_placeholder(self):
+    def test_load_legacy_uses_only_pid_pose(self):
         def old_pose(x, y, yaw):
             return {
                 "position": {"x": x, "y": y, "z": 0.0},
@@ -82,7 +82,7 @@ class WaypointAnnotationTest(unittest.TestCase):
                 "kitchen": {"nav_pose": old_pose(1.0, 1.0, 0.0),
                             "pid_pose": old_pose(2.0, 1.0, math.pi / 2), "aliases": ["厨房"]},
                 "back_exit": {"nav_pose": old_pose(-1.0, 2.0, 0.0), "pid_pose": placeholder},
-                "uncalibrated": {"nav_pose": placeholder, "pid_pose": placeholder},
+                "uncalibrated": {"nav_pose": old_pose(1.0, 2.0, 0.0)},
             },
         }
         self.target.write_text(yaml.safe_dump(original), encoding="utf-8")
@@ -92,12 +92,30 @@ class WaypointAnnotationTest(unittest.TestCase):
         precise = migrated["waypoints"]["kitchen"]["pose"]
         self.assertEqual((precise["x"], precise["y"]), (2.0, 1.0))
         self.assertAlmostEqual(precise["yaw"], math.pi / 2)
-        self.assertEqual(migrated["waypoints"]["back_exit"]["pose"],
-                         {"x": -1.0, "y": 2.0, "yaw": 0.0})
+        self.assertEqual(migrated["waypoints"]["back_exit"], {"aliases": [], "pose": None})
         self.assertIsNone(migrated["waypoints"]["uncalibrated"]["pose"])
         self.assertEqual(yaml.safe_load(self.target.read_text(encoding="utf-8")), original)
         with self.assertRaisesRegex(ValueError, "does not match"):
             load_waypoints(self.target, "map")
+
+        self.tool.waypoints_data = migrated
+        self.tool.save_waypoints_yaml(migrated)
+        self.assertEqual(yaml.safe_load(self.target.read_text(encoding="utf-8")), migrated)
+
+    def test_seat_shortcut_updates_the_same_single_pose(self):
+        self.mark("Seat-1", "餐椅", [(1.0, 1.0), (1.0, 2.0)])
+        with (
+            patch("builtins.input", return_value="0"),
+            patch.object(self.tool, "_collect_n_points", return_value=[(2.0, 3.0)]) as pick,
+            patch.object(self.tool, "_redraw_overlays"),
+        ):
+            self.tool._cmd_set_seat_pid()
+
+        pick.assert_called_once_with(1)
+        self.assertEqual(
+            yaml.safe_load(self.target.read_text(encoding="utf-8"))["waypoints"]["Seat-1"],
+            {"aliases": ["餐椅"], "pose": {"x": 2.0, "y": 3.0, "yaw": 0.0}},
+        )
 
     def test_external_edit_is_preserved(self):
         self.mark("kitchen", "厨房", [(1.0, 0.0), (2.0, 0.0)])

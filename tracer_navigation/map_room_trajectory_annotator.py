@@ -1,7 +1,21 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-"""Interactively mark rooms, door trajectories and GPSR goal poses on a map."""
+"""
+离线地图标注工具（Matplotlib 交互版）
+
+功能：
+1. 读取 .pgm + map.yaml 并显示地图。
+2. 标注多个房间边界（多边形）。
+3. 标注房间连接门：门框两点 + 中垂线上的两端点。
+4. 根据中垂线两端点生成示教轨迹（可自动生成正向和反向）。
+5. 将 rooms / connectors / trajectories 保存为 JSON。
+6. 标注 GPSR 航点的最终停靠位姿并保存为 YAML。
+
+说明：
+- Matplotlib 交互提示使用英文（按用户要求）。
+- 代码注释使用中文，尽量直白易懂。
+"""
 
 import argparse
 import json
@@ -15,9 +29,6 @@ import matplotlib.pyplot as plt
 import numpy as np
 import yaml
 from matplotlib.patches import Circle, Polygon
-
-
-from .configuration import read_yaml
 
 
 def waypoint_key(name):
@@ -67,7 +78,10 @@ def legacy_pose(record):
 
 
 def load_waypoints(path, frame_id):
-    raw = read_yaml(path) if path is not None and path.exists() else None
+    raw = None
+    if path is not None and path.exists():
+        with path.open(encoding="utf-8") as stream:
+            raw = yaml.safe_load(stream)
     if raw is not None and not isinstance(raw, dict):
         raise ValueError("Waypoint YAML must be a mapping.")
     data = dict(raw or {})
@@ -85,9 +99,9 @@ def load_waypoints(path, frame_id):
             raise ValueError(f"{name}: a waypoint must be a mapping.")
         entry = dict(record)
         precise = entry.pop("pid_pose", None)
-        approach = entry.pop("nav_pose", None)
+        entry.pop("nav_pose", None)
         if "pose" not in entry:
-            entry["pose"] = legacy_pose(precise) or legacy_pose(approach)
+            entry["pose"] = legacy_pose(precise)
         entry.setdefault("aliases", [])
         data["waypoints"][name] = entry
     validate_waypoints(data)
@@ -119,16 +133,25 @@ class MapRoomTrajectoryAnnotator:
             raise ValueError("Trajectory sample step must be finite and positive.")
         self.generate_reverse = not no_reverse
 
-        self.rooms = {}
-        self.connectors = []
-        self.trajectories = {}
-        self.waypoints_data = {}
+        # 地图元信息
+        self.resolution = None
+        self.origin_x = None
+        self.origin_y = None
+
+        # 标注数据
+        self.rooms = {}         # {room_name: [{"x":..,"y":..}, ...]}
+        self.connectors = []    # [{from,to,door_points,bisector_segment,trajectory_name,...}, ...]
+        self.trajectories = {}  # 与 trajectory_nav_server 兼容
+        self.waypoints_data = {"waypoints": {}}
         self.global_costmap_info = {}
         self.local_costmap_info = {}
 
+        # Matplotlib 对象
         self.fig = None
         self.ax = None
         self._overlay_artists = []
+
+        # 中间结果缓存（供交互使用）
         self._click_points = []
         self._key_pressed = None
 
@@ -140,9 +163,13 @@ class MapRoomTrajectoryAnnotator:
         self._load_costmap_infos()
         self._init_plot()
 
-        while plt.fignum_exists(self.fig.number):
+        while True:
+            if not plt.fignum_exists(self.fig.number):
+                print("Plot window closed. Exit.")
+                break
+
             self._print_command_menu()
-            cmd = input("\nInput command: ").strip().lower()
+            cmd = input("\nInput command [1-7]: ").strip().lower()
 
             if cmd in {"1", "add_room", "room"}:
                 self._cmd_add_room()
@@ -150,6 +177,8 @@ class MapRoomTrajectoryAnnotator:
                 self._cmd_add_connector()
             elif cmd in {"3", "set_waypoint", "waypoint", "wp"}:
                 self._cmd_set_waypoint()
+            elif cmd in {"4", "set_seat_pid", "seat_pid", "sp"}:
+                self._cmd_set_seat_pid()
             elif cmd in {"5", "list", "ls"}:
                 self._cmd_list()
             elif cmd in {"6", "save", "s"}:
@@ -164,19 +193,24 @@ class MapRoomTrajectoryAnnotator:
     @staticmethod
     def _print_command_menu():
         print("\n=== Offline Map Annotator ===")
+        print("Commands:")
         print("  1) add_room")
         print("  2) add_connector")
         print("  3) set_waypoint")
+        print("  4) set_seat_pid")
         print("  5) list")
         print("  6) save")
         print("  7) quit")
 
     def _load_map_info(self):
-        data = read_yaml(self.map_yaml)
-        if not isinstance(data, dict):
-            raise ValueError("Map YAML must be a mapping.")
+        with open(self.map_yaml, "r", encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+
         self.resolution = float(data["resolution"])
-        self.origin_x, self.origin_y, yaw = map(float, data["origin"])
+        origin = data["origin"]
+        self.origin_x = float(origin[0])
+        self.origin_y = float(origin[1])
+        yaw = float(origin[2])
         if (not all(map(math.isfinite, (self.resolution, self.origin_x, self.origin_y, yaw)))
                 or self.resolution <= 0 or abs(yaw) > 1e-8):
             raise ValueError("Expected a positive map resolution and a finite, unrotated origin.")
@@ -201,15 +235,19 @@ class MapRoomTrajectoryAnnotator:
         self.map_h, self.map_w = self.map_img.shape[:2]
 
     def _load_existing_json_if_any(self):
-        if not self.out_json.exists():
+        if not os.path.exists(self.out_json):
             return
 
-        with self.out_json.open(encoding="utf-8") as stream:
-            data = json.load(stream)
-        self.rooms = data.get("rooms", {})
-        self.connectors = data.get("connectors", [])
-        self.trajectories = data.get("trajectories", {})
-        print(f"Loaded existing annotation: {self.out_json}")
+        try:
+            with open(self.out_json, "r", encoding="utf-8") as f:
+                data = json.load(f)
+
+            self.rooms = data.get("rooms", {})
+            self.connectors = data.get("connectors", [])
+            self.trajectories = data.get("trajectories", {})
+            print(f"Loaded existing annotation: {self.out_json}")
+        except Exception as exc:
+            print(f"Warning: failed to load existing json: {exc}")
 
     def _load_costmap_infos(self):
         self.global_costmap_info = self._load_costmap_info(self.global_costmap_yaml, "global_costmap")
@@ -285,10 +323,10 @@ class MapRoomTrajectoryAnnotator:
             text = self.ax.text(cx, cy, room_name, color="yellow", fontsize=10, weight="bold")
             self._overlay_artists.append(text)
 
-        # 画门框和对应的预设轨迹。
+        # 画连接信息（门线 + 中垂线段）
         for conn in self.connectors:
             dp = conn["door_points"]
-            path = self.trajectories[conn["trajectory_name"]]
+            bp = conn["bisector_segment"]
 
             line1, = self.ax.plot(
                 [dp[0]["x"], dp[1]["x"]],
@@ -297,8 +335,8 @@ class MapRoomTrajectoryAnnotator:
                 linewidth=2,
             )
             line2, = self.ax.plot(
-                [point["x"] for point in path],
-                [point["y"] for point in path],
+                [bp[0]["x"], bp[1]["x"]],
+                [bp[0]["y"], bp[1]["y"]],
                 color="lime",
                 linewidth=2,
             )
@@ -613,18 +651,75 @@ class MapRoomTrajectoryAnnotator:
             print("Direction point is too close to the final position.")
             return
         pose = {"x": float(x), "y": float(y), "yaw": math.atan2(dy, dx)}
+        self._save_waypoint_pose(name, aliases, pose)
+
+    def _save_waypoint_pose(self, name, aliases, pose):
+        waypoints = self.waypoints_data["waypoints"]
+        old = waypoints.get(name, {})
         updated = {
             **self.waypoints_data,
             "waypoints": {**waypoints, name: {**old, "aliases": aliases, "pose": pose}},
         }
         try:
             self.save_waypoints_yaml(updated)
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError) as error:
             print(f"Could not save waypoint: {error}")
             return
         self.waypoints_data = updated
         self._redraw_overlays()
-        print(f"Saved {name}: ({x:.3f}, {y:.3f}), yaw={pose['yaw']:.3f} rad")
+        print(f"Saved {name}: ({pose['x']:.3f}, {pose['y']:.3f}), yaw={pose['yaw']:.3f} rad")
+
+    def _cmd_set_seat_pid(self):
+        if self.waypoints_yaml is None:
+            print("Set --waypoints-yaml to edit GPSR waypoints.")
+            return
+
+        waypoints = self.waypoints_data["waypoints"]
+        existing_seats = sorted(name for name in waypoints if self._is_supported_seat_name(name))
+        if existing_seats:
+            for idx, seat_name in enumerate(existing_seats):
+                print(f"  [{idx}] {seat_name}")
+        else:
+            print("No existing Seat-*/Sofa-* waypoint found in waypoints yaml.")
+            print("Create a seat waypoint with set_waypoint first.")
+            return
+
+        seat_name = self._select_waypoint_name(existing_seats, "Seat [index/name]: ")
+        if not seat_name:
+            print("Empty seat waypoint name.")
+            return
+
+        if not self._is_supported_seat_name(seat_name):
+            print("Only Seat-* or Sofa-* waypoint names are supported here.")
+            return
+
+        if seat_name not in waypoints:
+            print(f"Seat waypoint '{seat_name}' does not exist in {self.waypoints_yaml}.")
+            print("Create it with set_waypoint first.")
+            return
+
+        print("Left click one point for the final position. Heading is fixed at 0 rad.")
+        picked = self._collect_n_points(1)
+        if not picked:
+            print("Canceled.")
+            return
+
+        x, y = picked[0]
+        self._save_waypoint_pose(
+            seat_name, waypoints[seat_name]["aliases"], {"x": float(x), "y": float(y), "yaw": 0.0}
+        )
+
+    @staticmethod
+    def _select_waypoint_name(names, prompt):
+        raw = input(prompt).strip()
+        if not raw:
+            return ""
+        if raw.isdigit():
+            idx = int(raw)
+            if 0 <= idx < len(names):
+                return names[idx]
+            return raw
+        return raw
 
     def _collect_polygon_points(self):
         """
@@ -732,6 +827,11 @@ class MapRoomTrajectoryAnnotator:
             transformed.append((x, y))
         return transformed
 
+    @staticmethod
+    def _is_supported_seat_name(name):
+        normalized = str(name or "").lower()
+        return normalized.startswith("seat-") or normalized.startswith("sofa-")
+
     def _build_line_trajectory(self, p_start, p_end):
         """
         根据线段均匀采样轨迹点，并生成与 trajectory_nav_server 兼容的 pose 数组。
@@ -815,7 +915,7 @@ class MapRoomTrajectoryAnnotator:
             self.save_waypoints_yaml(self.waypoints_data)
 
 
-def main():
+def build_arg_parser():
     parser = argparse.ArgumentParser(description="Annotate rooms, doors and GPSR waypoints")
     parser.add_argument("--map-yaml", required=True, help="Nav2 occupancy map YAML")
     parser.add_argument("--map-pgm", help="Map image override (default: image from the map YAML)")
@@ -827,6 +927,11 @@ def main():
     parser.add_argument("--local-costmap-yaml", help="Optional local footprint overlay")
     parser.add_argument("--sample-step", type=float, default=0.05, help="Door path spacing in meters")
     parser.add_argument("--no-reverse", action="store_true", help="Only mark forward door paths")
+    return parser
+
+
+def main():
+    parser = build_arg_parser()
     args = parser.parse_args()
 
     try:

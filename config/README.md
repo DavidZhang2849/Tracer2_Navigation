@@ -91,6 +91,15 @@ ros2 launch tracer_navigation nav2.launch.py \
 ## GPSR 精确航点标注
 
 在有图形桌面的机器上启动标注器。它使用 Matplotlib、NumPy 和 PyYAML。
+在工作空间根目录执行下列命令可读取 `hardware.yaml` 中的地图和 Nav2 代价地图配置。
+房间、门和轨迹保存到 `src/tools/map_annotation/<地图名>_annotation.json`，
+航点保存到同目录下的 `<地图名>_waypoints.yaml`。
+
+```bash
+python3 src/tools/map_annotation/run_annotator.py
+```
+
+也可通过 ROS 2 入口显式指定文件。
 
 ```bash
 ros2 run tracer_navigation map_room_trajectory_annotator \
@@ -102,9 +111,11 @@ ros2 run tracer_navigation map_room_trajectory_annotator \
 选择 `3) set_waypoint`，输入新航点名或选已有航点，填写可选的自然语言别名。
 在地图上先点机器人最终停靠位置，再点车头朝向方向。工具随即保存米制的
 `pose: {x, y, yaw}`，航向用弧度，地图上显示一个位置和一个方向箭头。
-编辑已有航点时，别名输入留空会保留原值。已有旧版双位姿文件在保存时转成
-GPSR 格式，优先取已标定的 `pid_pose`，其次取已标定的 `nav_pose`。
-未标定航点保存为 `pose: null`。
+编辑已有航点时，别名输入留空会保留原值。`4) set_seat_pid` 可用一次点击更新已有
+`Seat-*` 或 `Sofa-*` 航点的最终位置，航向固定为 `0`，写入同一个 `pose` 字段。
+
+旧版双位姿文件保存时转成 GPSR 格式，只迁移已标定的 `pid_pose`。
+缺少有效 `pid_pose` 的旧航点保存为 `pose: null`，有需要时可通过 `3) set_waypoint` 重新标注。
 
 让 GPSR 规划器和执行器通过 `waypoints_file` 读取这份 YAML。执行器将唯一位姿
 作为 `NavigateToPose` 目标，默认行为树先常规导航，再比例微调位置并原地转到
@@ -126,9 +137,9 @@ RViz 显示方式见 [RViz README](../rviz/README.md#局部体素显示)。
 
 已确认地面在 `base_link` 中的 Z 为 0，机器人顶部为 Z=1.50 m。
 `nav2.launch.py` 自动启动 `obstacle_height_filter`，按每帧点云时间戳查询
-雷达到 `base_link` 的 TF，仅保留 `0.08 <= Z(base_link) <= 1.50 m` 的点。
+雷达到 `base_link` 的 TF，仅保留 `0.2 <= Z(base_link) <= 1.50 m` 的点。
 配置位于 `hardware.yaml` 的 `obstacle_filter.min_height/max_height`；
-0.08 m 是地面排除余量，低于该高度的矮障碍也会被排除，可按实际需求调小。
+0.2 m 是地面排除余量，低于该高度的矮障碍也会被排除，可按实际需求调小。
 这属于已知地面高度下的裁剪，不是自动地面平面分割。
 
 定位使用原始 `/livox/lidar`。过滤后的 `/navigation/obstacle_cloud` 供全局 ObstacleLayer 和原 VoxelLayer 使用。STVL 模式下，局部层读取另一路 `/navigation/local_obstacle_cloud`。

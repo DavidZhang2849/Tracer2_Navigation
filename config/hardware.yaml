@@ -33,7 +33,7 @@ robot:
 obstacle_filter:
   # Height in frames.base (base_link), not in the LiDAR, map or odom frame.
   # User confirmed floor Z = 0 and robot top Z = +1.50 m, 2026-11-11.
-  min_height: 0.08
+  min_height: 0.2
   max_height: 1.50
   transform_timeout: 0.1
 maps:
