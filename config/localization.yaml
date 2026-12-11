@@ -83,3 +83,4 @@
     use_pcd_map: true
     use_twist_prediction: false
     voxel_leaf_size: 0.2
+    zero_linear_velocity_hold_topic: /cmd_vel

@@ -57,6 +57,8 @@ def localization_parameters(template, hardware, map_path, use_sim_time=False):
         use_odom=False, use_twist_prediction=False,
         set_initial_pose=False, initial_pose_qw=1.0,
     )
+    if params.get('zero_linear_velocity_hold_topic'):
+        params['zero_linear_velocity_hold_topic'] = hardware['topics']['cmd_vel']
     return result
 
 

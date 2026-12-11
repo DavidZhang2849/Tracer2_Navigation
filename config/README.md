@@ -45,6 +45,11 @@
 取消、超时、TF 或里程计失效、局部代价图挡住车体扫掠范围时，节点发零速。
 可通过 `/behavior_tree_log` 中的 `RefineGoalPose` 和 `goal_refinement` 日志观察阶段及结果。
 
+NDT 监听 `hardware.yaml` 的底盘速度话题，默认是速度平滑器输出的 `/cmd_vel`。
+收到零线速度后，定位器锁定 `base_link` 在 `map` 中的位置和倾角，转向期间只更新 yaw。
+锁定持续到下一条非零线速度指令。重启定位节点后生效，`/alignment_status` 的
+`zero_linear_velocity_hold_active` 可用于录包核对锁定和解锁时刻。
+
 ## 区域标注与预设轨迹穿门
 
 用离线的 `map_room_trajectory_annotator` 对当前 Nav2 地图标注区域多边形、

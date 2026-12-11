@@ -33,16 +33,21 @@ def test_localization_uses_wheel_tf_and_never_assumes_the_origin():
     assert params['use_odom'] is False
     assert params['set_initial_pose'] is False
     assert params['initial_pose_qw'] == 1.0
+    assert params['zero_linear_velocity_hold_topic'] == hardware['topics']['cmd_vel']
     assert template == unchanged
 
 
 def test_topic_and_frame_overrides_reach_every_navigation_consumer():
     hardware = load_hardware(ROOT / 'config/hardware.yaml')
     hardware['topics'].update(cloud='/test/cloud', obstacle_cloud='/test/obstacles',
-                              odom='/test/odom')
+                              odom='/test/odom', cmd_vel='/test/cmd_vel')
     hardware['frames'].update(map='site', odom='wheel', base='chassis')
     hardware['robot']['footprint'] = [[0.4, 0.3], [0.4, -0.3], [-0.4, -0.3], [-0.4, 0.3]]
+    hardware['obstacle_filter'].update(min_height=0.08, max_height=1.50)
     nav = nav2_parameters(read_yaml(ROOT / 'config/nav2_humble.yaml'), hardware)
+    localization = localization_parameters(read_yaml(ROOT / 'config/localization.yaml'),
+                                           hardware, hardware['maps']['pcd'])
+    assert localization['/**']['ros__parameters']['zero_linear_velocity_hold_topic'] == '/test/cmd_vel'
     for name, frame in [('local_costmap', 'wheel'), ('global_costmap', 'site')]:
         params = nav[name][name]['ros__parameters']
         assert params['global_frame'] == frame
