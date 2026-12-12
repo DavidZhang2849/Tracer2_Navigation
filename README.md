@@ -1,8 +1,24 @@
 # Tracer 2 定位与导航
 
-## 执行命令
+## 工作日志
 
-每个 ROS 终端先按[构建与环境](#构建与环境)加载工作区。
+基于Agile Robot TRACER 2.0 底盘，进行面向家庭服务导航的二次开发。仅记录重要的功能改动历史 [GitHub 提交历史](https://github.com/DavidZhang2849/Tracer2_Navigation/commits/main/)
+
+| 提交时间 | 主要改动 | 提交 |
+| --- | --- | --- |
+| 2026-11-12 23:20 | 导入 Tracer 底盘、MID360、FAST-LIO 建图、Lidar_Localization（including NDT/GICP、Humble Nav2）的分步与组合启动配置，加入点云高度过滤，避免误认天花板为障碍物。 | [`5001cfb`](https://github.com/DavidZhang2849/Tracer2_Navigation/commit/5001cfb67ea8352eeafa9c0744ff79cff343ab7f) |
+| 2026-11-18 16:02–16:03 | 走廊建图完成，接入 URDF 机器人模型。 | [`fc4dd8f`](https://github.com/DavidZhang2849/Tracer2_Navigation/commit/fc4dd8f19a466fc8a67e28d5ca3fe30f0e933e79) · [`cda6825`](https://github.com/DavidZhang2849/Tracer2_Navigation/commit/cda6825bde3f1d04914e81435269898fff96823a) |
+| 2026-12-02 16:15 | 新场地建图完成。将 NDT 网格搜索设为默认全局初始化方式，并用 PCD 的 XY 范围约束配准点云。 | [`a5311b6`](https://github.com/DavidZhang2849/Tracer2_Navigation/commit/a5311b6cea1bcd03e41fa3b3e89bce8d4be63a72) |
+| 2026-12-05 14:26 | 启用 NDT 扫描运动保护，按底盘速度限制约束帧间配准变化。 | [`69da0db`](https://github.com/DavidZhang2849/Tracer2_Navigation/commit/69da0dbe5655608e2ec6729f5d9673a5f801ccd4) |
+| 2026-12-05 15:18 | 增加规划前等待时间、Cost Map局部体素衰减时间。避免因干扰导致路径规划失败。 | [`62df25c`](https://github.com/DavidZhang2849/Tracer2_Navigation/commit/62df25cd62ab6e108d199b9ee6279235725d6f47) |
+| 2026-12-05 16:13 | 在常规导航结束后加入比例微调(Proportion)。微调阶段先调整位置，再锁定平移进行原地对向。 | [`bd8f98a`](https://github.com/DavidZhang2849/Tracer2_Navigation/commit/bd8f98a8800be3869f22761b3dd4dd677cfc1d0c) |
+| 2026-12-06 15:13 | 接入房间和门的标注数据。跨区导航按房间之间的有向连接选路，到门口对准后用低速Pure Pursuit跟踪标注轨迹，再导航到目标点。 | [`36f7e3c`](https://github.com/DavidZhang2849/Tracer2_Navigation/commit/36f7e3c86ce391ea31068f78084fc397a1550fe8) |
+| 2026-12-06 15:47 | 为地图配置房间与门的标注文件，分步和组合导航入口在地图匹配时自动加载标注。 | [`3c305fd`](https://github.com/DavidZhang2849/Tracer2_Navigation/commit/3c305fd78c0c81e7521769581a025323ebd19596) |
+| 2026-12-07 10:46 | 新增离线 GPSR 航点标注。可在地图上点选停靠位置与车头朝向，保存带别名和 `pose: {x, y, yaw}` 的 YAML。 | [`4416db6`](https://github.com/DavidZhang2849/Tracer2_Navigation/commit/4416db6ed21bd8c668d9d38451bc6056588110ec) |
+| 2026-12-09 19:23 | 修改比例微调逻辑：保持停稳后的 XY，只调整 yaw。穿门入口先定位 XY，再停稳转向并复核，超差时最多重试两次。执行预设轨迹穿过门动作时，跳过局部代价地图检查，避免距离窄门门框太近导致停车。修复非 `map` 坐标系目标的判区错误。 | [`311b416`](https://github.com/DavidZhang2849/Tracer2_Navigation/commit/311b41651cea3dc788148071c0cc9f1a425b2f9a) |
+| 2026-12-11 12:20 | Nav2导航时增加定位器的零线速度锁定：线速度为 0 时停止更新 `base_link` 的 XY ，只更新 yaw。避免到达航点后，在微调阶段 NDT 定位位置发生意外偏移。 | [`38a39f2`](https://github.com/DavidZhang2849/Tracer2_Navigation/commit/38a39f2bbb7789dd8140933f0c8d0661d5c1640d) |
+
+## 执行命令
 
 ### 分步启动定位和导航
 
@@ -185,16 +201,3 @@ ros2 run seu_llm check_navigation
 | `navigation failed` / `navigation timeout` | 规划、控制和末端微调日志 |
 
 完整错误、退出码及取消处理见 [GPSR 错误返回](docs/gpsr/README.md#导航依赖检查与错误返回)。
-
-## 工作日志
-
-按首次提交起的主要功能改动记录，时间为北京时间。 [GitHub 提交历史](https://github.com/DavidZhang2849/Tracer2_Navigation/commits/main/)
-
-| 提交时间 | 主要改动 | 提交 |
-| --- | --- | --- |
-| 2026-11-12 23:20 | 导入 Tracer 底盘、MID360、FAST-LIO 建图、PCD 定位和 Humble Nav2 的分步与组合启动配置，加入点云障碍过滤和隔离验证脚本。 | [`5001cfb`](https://github.com/DavidZhang2849/Tracer2_Navigation/commit/5001cfb67ea8352eeafa9c0744ff79cff343ab7f) |
-| 2026-11-18 16:02–16:03 | 默认地图切换为 `home`，接入 URDF 模型发布、独立预览入口和导航 RViz 显示。 | [`fc4dd8f`](https://github.com/DavidZhang2849/Tracer2_Navigation/commit/fc4dd8f19a466fc8a67e28d5ca3fe30f0e933e79) · [`cda6825`](https://github.com/DavidZhang2849/Tracer2_Navigation/commit/cda6825bde3f1d04914e81435269898fff96823a) |
-| 2026-12-02 16:15 | 将 NDT 网格搜索设为默认全局初始化方式，并用 PCD 的 XY 范围约束配准点云。 | [`a5311b6`](https://github.com/DavidZhang2849/Tracer2_Navigation/commit/a5311b6cea1bcd03e41fa3b3e89bce8d4be63a72) |
-| 2026-12-05 14:26 | 启用 NDT 扫描运动保护，按底盘速度限制约束帧间配准变化。 | [`69da0db`](https://github.com/DavidZhang2849/Tracer2_Navigation/commit/69da0dbe5655608e2ec6729f5d9673a5f801ccd4) |
-| 2026-12-05 15:18 | 切换到 `home_new` 地图，增加规划前等待与清图、STVL 局部体素衰减、导航诊断脚本和 RViz 配置。 | [`62df25c`](https://github.com/DavidZhang2849/Tracer2_Navigation/commit/62df25cd62ab6e108d199b9ee6279235725d6f47) |
-| 2026-12-05 16:13 | 在常规导航结束后加入比例微调，先调整位置，再锁定平移进行原地对向。 | [`bd8f98a`](https://github.com/DavidZhang2849/Tracer2_Navigation/commit/bd8f98a8800be3869f22761b3dd4dd677cfc1d0c) |
